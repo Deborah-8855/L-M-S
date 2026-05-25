@@ -1,0 +1,4440 @@
+==================== ai-ingestion/Dockerfile ====================
+FROM python:3.11-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libreoffice \
+    libreoffice-writer \
+    fonts-dejavu-core \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY worker ./worker
+
+# Run as module so imports work correctly
+CMD ["python", "-u", "-m", "worker.main"]
+==================== ai-ingestion/requirements.txt ====================
+pymupdf==1.24.9
+ psycopg[binary]==3.2.1
+ boto3==1.34.162
+ python-dotenv==1.0.1
+tenacity==9.0
+pika==1.3.2
+requests==2.32.3
+
+==================== ai-ingestion/worker/__init__.py ====================
+# makes "worker" a Python package
+
+==================== ai-ingestion/worker/chunk.py ====================
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import List, Optional, Dict, Any, Iterable, Tuple
+
+from worker.extract import (
+    Block,
+    PageRecord,
+    Visual,
+    ElementRecord,
+    TableRecord,
+)
+
+
+HEADING_RE = re.compile(r"^\s*\d+(\.\d+)*\s+.+$")
+EXERCISE_RE = re.compile(r"^\s*(Exercise|Activity|Practice)\s+\d+(\.\d+)?", re.IGNORECASE)
+EXAMPLE_RE = re.compile(r"^\s*(Example|Worked Example)\s+\d+(\.\d+)?", re.IGNORECASE)
+OBJECTIVE_RE = re.compile(r"^\s*(Objective|Objectives|Learning Outcome|Learning Outcomes)\b", re.IGNORECASE)
+SUMMARY_RE = re.compile(r"^\s*(Summary|Key Points|Recap)\b", re.IGNORECASE)
+CAPTION_RE = re.compile(
+    r"^\s*(figure|fig\.?|diagram|chart|map|image|photo|plate|table)\s*[\dA-Za-z\.\-:]*\s+.+$",
+    re.IGNORECASE,
+)
+QUESTION_RE = re.compile(r"^\s*(\(?[a-zA-Z0-9]+\)|\d+[\.\)])\s+.+$")
+TABLE_LINE_RE = re.compile(r"\s{2,}|\t|\|")
+NOTE_RE = re.compile(r"^\s*(note|remember|important|key idea)\b", re.IGNORECASE)
+
+
+@dataclass
+class Chunk:
+    heading: Optional[str]
+    page_start: int
+    page_end: int
+    text: str
+    metadata: Dict[str, Any]
+
+
+def estimate_token_count(text: str) -> int:
+    return max(1, len((text or "").strip()) // 4)
+
+
+def normalize_text(text: str) -> str:
+    lines = [line.strip() for line in (text or "").splitlines()]
+    lines = [line for line in lines if line]
+    return "\n".join(lines).strip()
+
+
+def normalize_inline(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def first_line(text: str) -> str:
+    lines = normalize_text(text).splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def split_large_text(text: str, max_chars: int = 3500, overlap_chars: int = 250) -> List[str]:
+    text = normalize_text(text)
+    if not text:
+        return []
+
+    if len(text) <= max_chars:
+        return [text]
+
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
+    if not paragraphs:
+        return [text]
+
+    parts: List[str] = []
+    current = ""
+
+    for para in paragraphs:
+        candidate = f"{current}\n\n{para}".strip() if current else para
+        if len(candidate) <= max_chars:
+            current = candidate
+            continue
+
+        if current:
+            parts.append(current)
+
+        if len(para) <= max_chars:
+            current = para
+        else:
+            start = 0
+            while start < len(para):
+                end = min(len(para), start + max_chars)
+                piece = para[start:end].strip()
+                if piece:
+                    parts.append(piece)
+                if end >= len(para):
+                    break
+                start = max(0, end - overlap_chars)
+            current = ""
+
+    if current:
+        parts.append(current)
+
+    return parts
+
+
+def classify_text_kind(text: str) -> Optional[str]:
+    fl = first_line(text)
+    if not fl:
+        return None
+
+    if CAPTION_RE.match(fl):
+        if fl.lower().startswith("table"):
+            return "table_caption"
+        return "figure_caption"
+
+    if EXERCISE_RE.match(fl):
+        return "exercise"
+
+    if EXAMPLE_RE.match(fl):
+        return "worked_example"
+
+    if OBJECTIVE_RE.match(fl):
+        return "learning_objectives"
+
+    if SUMMARY_RE.match(fl):
+        return "summary"
+
+    if HEADING_RE.match(fl):
+        return "heading"
+
+    if QUESTION_RE.match(fl):
+        return "question"
+
+    if NOTE_RE.match(fl):
+        return "note"
+
+    if TABLE_LINE_RE.search(fl) and len(fl.split()) >= 3:
+        return "table_like"
+
+    return None
+
+
+def block_sort_key(block: Block) -> Tuple[int, int, float, float]:
+    return (
+        block.page_num,
+        getattr(block, "reading_order", 0),
+        getattr(block, "y0", 0.0),
+        getattr(block, "x0", 0.0),
+    )
+
+
+def sort_blocks(blocks: Iterable[Block]) -> List[Block]:
+    return sorted(blocks, key=block_sort_key)
+
+
+def sort_elements(elements: Iterable[ElementRecord]) -> List[ElementRecord]:
+    return sorted(
+        elements,
+        key=lambda e: (
+            e.page_number,
+            getattr(e, "reading_order", 0),
+            getattr(e, "element_index", 0),
+            getattr(e, "y0", 0.0),
+            getattr(e, "x0", 0.0),
+        ),
+    )
+
+
+def visuals_by_page(visuals: Optional[List[Visual]]) -> Dict[int, List[Visual]]:
+    out: Dict[int, List[Visual]] = {}
+    for v in visuals or []:
+        out.setdefault(v.page_num, []).append(v)
+    for page_num in out:
+        out[page_num].sort(key=lambda x: (x.y0, x.x0, x.visual_index))
+    return out
+
+
+def tables_by_page(tables: Optional[List[TableRecord]]) -> Dict[int, List[TableRecord]]:
+    out: Dict[int, List[TableRecord]] = {}
+    for t in tables or []:
+        out.setdefault(t.page_start, []).append(t)
+    for page_num in out:
+        out[page_num].sort(key=lambda x: (x.y0, x.x0, x.table_index))
+    return out
+
+
+def page_summary_text(
+    page: PageRecord,
+    page_elements: List[ElementRecord],
+    page_visuals: List[Visual],
+    page_tables: List[TableRecord],
+) -> Optional[str]:
+    signals: List[str] = []
+
+    if page.has_images:
+        signals.append("contains images")
+    if page.has_tables:
+        signals.append("contains tables")
+    if page.has_diagrams:
+        signals.append("contains diagrams")
+    if page.metadata.get("has_equations"):
+        signals.append("contains equations")
+
+    heading_candidates: List[str] = []
+    for e in page_elements[:8]:
+        if e.element_type in {"heading", "subheading"}:
+            txt = normalize_inline(e.title or e.text or "")
+            if txt:
+                heading_candidates.append(txt)
+
+    visual_labels: List[str] = []
+    for v in page_visuals[:3]:
+        label = v.caption_text or v.title or v.visual_type
+        if label:
+            visual_labels.append(normalize_inline(label))
+
+    table_labels: List[str] = []
+    for t in page_tables[:3]:
+        label = t.caption_text or t.title or f"Table {t.table_index}"
+        if label:
+            table_labels.append(normalize_inline(label))
+
+    preview_parts: List[str] = []
+    for e in page_elements[:6]:
+        txt = normalize_inline(e.text or "")
+        if txt:
+            preview_parts.append(txt)
+    preview = " ".join(preview_parts)[:600].strip()
+
+    if not signals and not heading_candidates and not preview and not page_visuals and not page_tables:
+        return None
+
+    out = [f"Page {page.page_num} summary:"]
+    if signals:
+        out.append("This page " + "; ".join(signals) + ".")
+    if heading_candidates:
+        out.append("Possible section headings: " + "; ".join(heading_candidates[:4]) + ".")
+    if visual_labels:
+        out.append("Visual elements: " + "; ".join(visual_labels[:3]) + ".")
+    if table_labels:
+        out.append("Tables: " + "; ".join(table_labels[:3]) + ".")
+    if preview:
+        out.append("Text preview: " + preview)
+
+    return "\n".join(out).strip()
+
+
+def visual_summary_chunks(
+    page_visuals: List[Visual],
+    base_meta: Dict[str, Any],
+    page_num: int,
+    sort_seed: int,
+) -> List[Chunk]:
+    chunks: List[Chunk] = []
+
+    for i, visual in enumerate(page_visuals):
+        title = visual.title or visual.caption_text or f"{visual.visual_type.title()} on page {page_num}"
+
+        reviewed_summary = (visual.metadata or {}).get("reviewed_summary")
+        embedding_text = (visual.metadata or {}).get("embedding_text")
+
+        desc_parts = [f"Visual type: {visual.visual_type}."]
+
+        if visual.caption_text:
+            desc_parts.append(f"Caption: {visual.caption_text}")
+
+        if reviewed_summary:
+            desc_parts.append(f"Reviewed summary: {reviewed_summary}")
+        elif visual.alt_text:
+            desc_parts.append(f"Visual summary: {visual.alt_text}")
+
+        if visual.surrounding_text:
+            desc_parts.append(f"Nearby text: {visual.surrounding_text[:900]}")
+
+        text = "\n".join(desc_parts).strip()
+        final_embedding_text = embedding_text or text
+
+        metadata = {
+            **base_meta,
+            "chunk_type": "visual_summary",
+            "pedagogical_role": (visual.metadata or {}).get("pedagogical_role", "reference"),
+            "page_number": page_num,
+            "source_visual_index": visual.visual_index,
+            "visual_type": visual.visual_type,
+            "is_generated_summary": True,
+            "is_instructional": True,
+            "is_assessment_content": False,
+            "linked_visual_ids": [visual.visual_index],
+            "linked_table_ids": [],
+            "embedding_text": final_embedding_text,
+            "token_count_estimate": estimate_token_count(final_embedding_text),
+            "sort_key": sort_seed + i,
+            "review_priority": 30,
+        }
+
+        chunks.append(
+            Chunk(
+                heading=title,
+                page_start=page_num,
+                page_end=page_num,
+                text=text,
+                metadata=metadata,
+            )
+        )
+
+    return chunks
+
+
+def table_summary_chunks(
+    page_tables: List[TableRecord],
+    base_meta: Dict[str, Any],
+    page_num: int,
+    sort_seed: int,
+) -> List[Chunk]:
+    chunks: List[Chunk] = []
+
+    for i, table in enumerate(page_tables):
+        title = table.title or table.caption_text or f"Table {table.table_index} on page {page_num}"
+
+        text_parts: List[str] = []
+        if table.caption_text:
+            text_parts.append(f"Caption: {table.caption_text}")
+        if table.normalized_text:
+            text_parts.append(table.normalized_text)
+        if table.reviewed_summary:
+            text_parts.append(f"Reviewed summary: {table.reviewed_summary}")
+
+        text = "\n\n".join([p.strip() for p in text_parts if p and p.strip()]).strip()
+        if not text:
+            text = f"Table on page {page_num}."
+
+        embedding_text = table.embedding_text or text
+
+        metadata = {
+            **base_meta,
+            "chunk_type": "table",
+            "pedagogical_role": table.pedagogical_role or "reference",
+            "page_number": page_num,
+            "source_table_index": table.table_index,
+            "table_type": table.table_type,
+            "is_generated_summary": True,
+            "is_instructional": True,
+            "is_assessment_content": False,
+            "linked_visual_ids": [],
+            "linked_table_ids": [table.table_index],
+            "embedding_text": embedding_text,
+            "token_count_estimate": estimate_token_count(embedding_text),
+            "sort_key": sort_seed + i,
+            "review_priority": 40,
+        }
+
+        chunks.append(
+            Chunk(
+                heading=title,
+                page_start=page_num,
+                page_end=page_num,
+                text=text,
+                metadata=metadata,
+            )
+        )
+
+    return chunks
+
+
+def _element_links_for_page(
+    element: ElementRecord,
+    page_visuals: List[Visual],
+    page_tables: List[TableRecord],
+) -> Tuple[List[int], List[int]]:
+    linked_visual_ids: List[int] = []
+    linked_table_ids: List[int] = []
+
+    ex0, ey0, ex1, ey1 = element.x0, element.y0, element.x1, element.y1
+
+    # visuals
+    for v in page_visuals:
+        vx = (v.x0 + v.x1) / 2
+        vy = (v.y0 + v.y1) / 2
+        ex = (ex0 + ex1) / 2
+        ey = (ey0 + ey1) / 2
+        dist = ((vx - ex) ** 2 + (vy - ey) ** 2) ** 0.5
+        if dist <= 220:
+            linked_visual_ids.append(v.visual_index)
+
+    # tables
+    for t in page_tables:
+        tx = (t.x0 + t.x1) / 2
+        ty = (t.y0 + t.y1) / 2
+        ex = (ex0 + ex1) / 2
+        ey = (ey0 + ey1) / 2
+        dist = ((tx - ex) ** 2 + (ty - ey) ** 2) ** 0.5
+        if dist <= 240:
+            linked_table_ids.append(t.table_index)
+
+    return list(dict.fromkeys(linked_visual_ids))[:8], list(dict.fromkeys(linked_table_ids))[:8]
+
+
+def _chunk_type_from_element(element: ElementRecord) -> str:
+    et = element.element_type
+
+    if et in {"heading", "subheading", "paragraph", "list", "list_item", "note", "callout"}:
+        return "section_body"
+    if et == "activity":
+        return "exercise"
+    if et == "example":
+        return "worked_example"
+    if et == "question":
+        return "exercise"
+    if et == "caption":
+        txt = first_line(element.text or "")
+        return "table_caption" if txt.lower().startswith("table") else "figure_caption"
+    if et == "table":
+        return "table"
+    if et in {"figure", "equation"}:
+        return "visual_summary"
+
+    kind = classify_text_kind(element.text or "")
+    if kind in {"exercise", "worked_example", "learning_objectives", "summary", "figure_caption", "table_caption", "table"}:
+        return kind
+    return "section_body"
+
+
+def _pedagogical_role_from_element(element: ElementRecord, chunk_type: str) -> str:
+    if chunk_type == "worked_example":
+        return "worked_example"
+    if chunk_type == "exercise":
+        return "assessment" if element.is_assessment_content else "activity"
+    if chunk_type == "summary":
+        return "summary"
+    if chunk_type in {"figure_caption", "table_caption", "visual_summary", "table"}:
+        return "reference"
+    if element.element_type == "note":
+        return "teacher_note"
+    return "concept_explanation"
+
+
+def _embedding_text_for_element_chunk(
+    heading: Optional[str],
+    section_path: Optional[str],
+    text: str,
+    linked_visual_ids: List[int],
+    linked_table_ids: List[int],
+) -> str:
+    parts: List[str] = []
+    if section_path:
+        parts.append(f"Section path: {section_path}.")
+    elif heading:
+        parts.append(f"Heading: {heading}.")
+
+    body = normalize_text(text)
+    if body:
+        parts.append(body)
+
+    if linked_visual_ids:
+        parts.append("Linked visuals present.")
+    if linked_table_ids:
+        parts.append("Linked tables present.")
+
+    return "\n\n".join(parts).strip()
+
+
+def _flush_accumulator(
+    chunks: List[Chunk],
+    base_meta: Dict[str, Any],
+    cur_heading: Optional[str],
+    cur_section_path: Optional[str],
+    cur_type: str,
+    cur_role: str,
+    cur_text: List[str],
+    cur_visual_ids: List[int],
+    cur_table_ids: List[int],
+    page_start: Optional[int],
+    page_end: Optional[int],
+    source_element_start_index: Optional[int],
+    source_element_end_index: Optional[int],
+    sort_counter: int,
+    max_chars: int,
+    overlap_chars: int,
+    is_instructional: bool,
+    is_assessment_content: bool,
+    review_priority: int,
+) -> int:
+    if not cur_text or page_start is None or page_end is None:
+        return sort_counter
+
+    merged_text = "\n\n".join(t for t in cur_text if t and t.strip()).strip()
+    if not merged_text:
+        return sort_counter
+
+    embedding_text = _embedding_text_for_element_chunk(
+        heading=cur_heading,
+        section_path=cur_section_path,
+        text=merged_text,
+        linked_visual_ids=list(dict.fromkeys(cur_visual_ids)),
+        linked_table_ids=list(dict.fromkeys(cur_table_ids)),
+    )
+
+    parts = split_large_text(merged_text, max_chars=max_chars, overlap_chars=overlap_chars)
+    if not parts:
+        return sort_counter
+
+    # If split occurs, keep same element range metadata for now.
+    for part in parts:
+        part_embedding_text = _embedding_text_for_element_chunk(
+            heading=cur_heading,
+            section_path=cur_section_path,
+            text=part,
+            linked_visual_ids=list(dict.fromkeys(cur_visual_ids)),
+            linked_table_ids=list(dict.fromkeys(cur_table_ids)),
+        )
+
+        metadata = {
+            **base_meta,
+            "chunk_type": cur_type,
+            "pedagogical_role": cur_role,
+            "page_start": page_start,
+            "page_end": page_end,
+            "section_path": cur_section_path,
+            "source_element_start_index": source_element_start_index,
+            "source_element_end_index": source_element_end_index,
+            "token_count_estimate": estimate_token_count(part_embedding_text),
+            "linked_visual_ids": list(dict.fromkeys(cur_visual_ids))[:10],
+            "linked_table_ids": list(dict.fromkeys(cur_table_ids))[:10],
+            "embedding_text": part_embedding_text,
+            "needs_reembedding": False,
+            "is_instructional": is_instructional,
+            "is_assessment_content": is_assessment_content,
+            "review_priority": review_priority,
+            "sort_key": sort_counter,
+        }
+
+        chunks.append(
+            Chunk(
+                heading=cur_heading,
+                page_start=page_start,
+                page_end=page_end,
+                text=part,
+                metadata=metadata,
+            )
+        )
+        sort_counter += 10
+
+    return sort_counter
+
+
+def chunk_blocks(
+    blocks: List[Block],
+    base_meta: Dict[str, Any],
+    pages: Optional[List[PageRecord]] = None,
+    visuals: Optional[List[Visual]] = None,
+    elements: Optional[List[ElementRecord]] = None,
+    tables: Optional[List[TableRecord]] = None,
+    max_chars: int = 3500,
+    overlap_chars: int = 250,
+    include_page_summaries: bool = True,
+    include_visual_summaries: bool = True,
+    include_table_summaries: bool = True,
+) -> List[Chunk]:
+    """
+    Professional chunking pass:
+    - prefers structured elements
+    - supports visuals and tables as first-class assets
+    - preserves section path and element ranges
+    - prepares embedding_text
+    """
+    pages_map = {p.page_num: p for p in (pages or [])}
+    visuals_map = visuals_by_page(visuals)
+    tables_map = tables_by_page(tables)
+
+    chunks: List[Chunk] = []
+    sort_counter = 10
+
+    # -------------------------------------------------
+    # Preferred path: structured elements
+    # -------------------------------------------------
+    if elements:
+        ordered_elements = sort_elements(elements)
+
+        cur_heading: Optional[str] = None
+        cur_section_path: Optional[str] = None
+        cur_type: str = "section_body"
+        cur_role: str = "concept_explanation"
+        cur_text: List[str] = []
+        cur_visual_ids: List[int] = []
+        cur_table_ids: List[int] = []
+        page_start: Optional[int] = None
+        page_end: Optional[int] = None
+        source_element_start_index: Optional[int] = None
+        source_element_end_index: Optional[int] = None
+        cur_is_instructional = True
+        cur_is_assessment = False
+        cur_review_priority = 0
+
+        current_page_num: Optional[int] = None
+        page_elements_buffer: List[ElementRecord] = []
+
+        def flush() -> None:
+            nonlocal sort_counter
+            nonlocal cur_heading, cur_section_path, cur_type, cur_role
+            nonlocal cur_text, cur_visual_ids, cur_table_ids
+            nonlocal page_start, page_end
+            nonlocal source_element_start_index, source_element_end_index
+            nonlocal cur_is_instructional, cur_is_assessment, cur_review_priority
+
+            sort_counter = _flush_accumulator(
+                chunks=chunks,
+                base_meta=base_meta,
+                cur_heading=cur_heading,
+                cur_section_path=cur_section_path,
+                cur_type=cur_type,
+                cur_role=cur_role,
+                cur_text=cur_text,
+                cur_visual_ids=cur_visual_ids,
+                cur_table_ids=cur_table_ids,
+                page_start=page_start,
+                page_end=page_end,
+                source_element_start_index=source_element_start_index,
+                source_element_end_index=source_element_end_index,
+                sort_counter=sort_counter,
+                max_chars=max_chars,
+                overlap_chars=overlap_chars,
+                is_instructional=cur_is_instructional,
+                is_assessment_content=cur_is_assessment,
+                review_priority=cur_review_priority,
+            )
+
+            cur_text = []
+            cur_visual_ids = []
+            cur_table_ids = []
+            page_start = None
+            page_end = None
+            source_element_start_index = None
+            source_element_end_index = None
+            cur_type = "section_body"
+            cur_role = "concept_explanation"
+            cur_is_instructional = True
+            cur_is_assessment = False
+            cur_review_priority = 0
+
+        def emit_page_assets(page_num: int, page_elements: List[ElementRecord]) -> None:
+            nonlocal sort_counter
+
+            page = pages_map.get(page_num)
+            page_visuals = visuals_map.get(page_num, [])
+            page_tables = tables_map.get(page_num, [])
+
+            if include_page_summaries and page:
+                summary = page_summary_text(page, page_elements, page_visuals, page_tables)
+                if summary:
+                    embedding_text = summary
+                    chunks.append(
+                        Chunk(
+                            heading=f"Page {page_num} Summary",
+                            page_start=page_num,
+                            page_end=page_num,
+                            text=summary,
+                            metadata={
+                                **base_meta,
+                                "chunk_type": "page_summary",
+                                "pedagogical_role": "reference",
+                                "page_number": page_num,
+                                "token_count_estimate": estimate_token_count(embedding_text),
+                                "is_generated_summary": True,
+                                "is_instructional": True,
+                                "is_assessment_content": False,
+                                "linked_visual_ids": [],
+                                "linked_table_ids": [],
+                                "embedding_text": embedding_text,
+                                "sort_key": sort_counter,
+                                "review_priority": 20,
+                            },
+                        )
+                    )
+                    sort_counter += 10
+
+            if include_visual_summaries and page_visuals:
+                vs = visual_summary_chunks(
+                    page_visuals=page_visuals,
+                    base_meta=base_meta,
+                    page_num=page_num,
+                    sort_seed=sort_counter,
+                )
+                chunks.extend(vs)
+                sort_counter += 10 * max(1, len(vs))
+
+            if include_table_summaries and page_tables:
+                ts = table_summary_chunks(
+                    page_tables=page_tables,
+                    base_meta=base_meta,
+                    page_num=page_num,
+                    sort_seed=sort_counter,
+                )
+                chunks.extend(ts)
+                sort_counter += 10 * max(1, len(ts))
+
+        for e in ordered_elements:
+            if current_page_num is None:
+                current_page_num = e.page_number
+
+            if e.page_number != current_page_num:
+                flush()
+                emit_page_assets(current_page_num, page_elements_buffer)
+                page_elements_buffer = []
+                current_page_num = e.page_number
+
+            page_elements_buffer.append(e)
+
+            etext = normalize_text(e.text or "")
+            if not etext and e.element_type not in {"figure", "equation", "table"}:
+                continue
+
+            element_chunk_type = _chunk_type_from_element(e)
+            element_role = _pedagogical_role_from_element(e, element_chunk_type)
+
+            page_visuals = visuals_map.get(e.page_number, [])
+            page_tables = tables_map.get(e.page_number, [])
+            element_visual_ids, element_table_ids = _element_links_for_page(e, page_visuals, page_tables)
+
+            this_heading = normalize_inline(e.title or e.text or "") if e.element_type in {"heading", "subheading"} else None
+            this_section_path = e.hierarchy_path
+
+            standalone_types = {"exercise", "worked_example", "learning_objectives", "summary", "figure_caption", "table_caption", "table", "visual_summary"}
+
+            if e.element_type in {"heading", "subheading"}:
+                flush()
+                cur_heading = this_heading
+                cur_section_path = this_section_path
+                cur_type = "section_body"
+                cur_role = "concept_explanation"
+                page_start = e.page_number
+                page_end = e.page_number
+                source_element_start_index = e.element_index
+                source_element_end_index = e.element_index
+                cur_text = [etext] if etext else []
+                cur_visual_ids = list(element_visual_ids)
+                cur_table_ids = list(element_table_ids)
+                cur_is_instructional = True
+                cur_is_assessment = False
+                cur_review_priority = 10
+                continue
+
+            if element_chunk_type in standalone_types:
+                flush()
+
+                chunk_heading = this_heading or cur_heading or first_line(etext) or e.element_type.replace("_", " ").title()
+                chunk_section_path = this_section_path or cur_section_path
+
+                chunk_body = etext
+                if not chunk_body and e.element_type in {"figure", "equation"}:
+                    chunk_body = normalize_text(e.text or e.title or "")
+
+                metadata = {
+                    **base_meta,
+                    "chunk_type": element_chunk_type,
+                    "pedagogical_role": element_role,
+                    "page_start": e.page_number,
+                    "page_end": e.page_number,
+                    "section_path": chunk_section_path,
+                    "source_element_start_index": e.element_index,
+                    "source_element_end_index": e.element_index,
+                    "linked_visual_ids": list(dict.fromkeys(element_visual_ids))[:10],
+                    "linked_table_ids": list(dict.fromkeys(element_table_ids))[:10],
+                    "embedding_text": _embedding_text_for_element_chunk(
+                        heading=chunk_heading,
+                        section_path=chunk_section_path,
+                        text=chunk_body,
+                        linked_visual_ids=element_visual_ids,
+                        linked_table_ids=element_table_ids,
+                    ),
+                    "needs_reembedding": False,
+                    "is_instructional": e.is_instructional,
+                    "is_assessment_content": e.is_assessment_content,
+                    "token_count_estimate": estimate_token_count(chunk_body),
+                    "sort_key": sort_counter,
+                    "review_priority": 50 if element_chunk_type in {"table", "visual_summary"} else 35,
+                }
+
+                chunks.append(
+                    Chunk(
+                        heading=chunk_heading,
+                        page_start=e.page_number,
+                        page_end=e.page_number,
+                        text=chunk_body,
+                        metadata=metadata,
+                    )
+                )
+                sort_counter += 10
+                continue
+
+            # accumulate normal instructional body
+            if page_start is None:
+                page_start = e.page_number
+                source_element_start_index = e.element_index
+                if not cur_heading and this_heading:
+                    cur_heading = this_heading
+                if not cur_section_path and this_section_path:
+                    cur_section_path = this_section_path
+
+            page_end = e.page_number
+            source_element_end_index = e.element_index
+
+            if not cur_heading and this_heading:
+                cur_heading = this_heading
+            if not cur_section_path and this_section_path:
+                cur_section_path = this_section_path
+
+            cur_type = "section_body"
+            cur_role = "concept_explanation"
+            cur_text.append(etext)
+            cur_visual_ids.extend(element_visual_ids)
+            cur_table_ids.extend(element_table_ids)
+            cur_is_instructional = cur_is_instructional and e.is_instructional
+            cur_is_assessment = cur_is_assessment or e.is_assessment_content
+            cur_review_priority = max(cur_review_priority, 10)
+
+            current_len = sum(len(t) for t in cur_text)
+            current_tokens = estimate_token_count("\n\n".join(cur_text))
+            if current_len > max_chars or current_tokens > 900:
+                flush()
+                # preserve heading context across section flushes
+
+        flush()
+
+        if current_page_num is not None:
+            emit_page_assets(current_page_num, page_elements_buffer)
+
+    # -------------------------------------------------
+    # Fallback path: raw blocks only
+    # -------------------------------------------------
+    else:
+        blocks = sort_blocks(blocks)
+
+        cur_heading: Optional[str] = None
+        cur_text: List[str] = []
+        cur_visual_ids: List[int] = []
+        cur_table_ids: List[int] = []
+        cur_type: str = "section_body"
+        page_start: Optional[int] = None
+        page_end: Optional[int] = None
+
+        def flush_block_mode(force_heading: Optional[str] = None) -> None:
+            nonlocal sort_counter, cur_text, cur_visual_ids, cur_table_ids, cur_type, page_start, page_end
+
+            if not cur_text or page_start is None or page_end is None:
+                cur_text = []
+                cur_visual_ids = []
+                cur_table_ids = []
+                return
+
+            merged_text = "\n\n".join(t for t in cur_text if t.strip()).strip()
+            if not merged_text:
+                cur_text = []
+                cur_visual_ids = []
+                cur_table_ids = []
+                return
+
+            parts = split_large_text(merged_text, max_chars=max_chars, overlap_chars=overlap_chars)
+            for part in parts:
+                embedding_text = _embedding_text_for_element_chunk(
+                    heading=force_heading or cur_heading,
+                    section_path=None,
+                    text=part,
+                    linked_visual_ids=list(dict.fromkeys(cur_visual_ids)),
+                    linked_table_ids=list(dict.fromkeys(cur_table_ids)),
+                )
+                chunks.append(
+                    Chunk(
+                        heading=force_heading or cur_heading,
+                        page_start=page_start,
+                        page_end=page_end,
+                        text=part,
+                        metadata={
+                            **base_meta,
+                            "chunk_type": cur_type,
+                            "pedagogical_role": "concept_explanation",
+                            "page_start": page_start,
+                            "page_end": page_end,
+                            "token_count_estimate": estimate_token_count(embedding_text),
+                            "linked_visual_ids": list(dict.fromkeys(cur_visual_ids))[:10],
+                            "linked_table_ids": list(dict.fromkeys(cur_table_ids))[:10],
+                            "embedding_text": embedding_text,
+                            "needs_reembedding": False,
+                            "is_instructional": True,
+                            "is_assessment_content": cur_type == "exercise",
+                            "sort_key": sort_counter,
+                            "review_priority": 10,
+                        },
+                    )
+                )
+                sort_counter += 10
+
+            cur_text = []
+            cur_visual_ids = []
+            cur_table_ids = []
+            cur_type = "section_body"
+
+        for b in blocks:
+            text = normalize_text(b.text)
+            if not text:
+                continue
+
+            fl = first_line(text)
+            kind = classify_text_kind(fl)
+
+            if page_start is None:
+                page_start = b.page_num
+            page_end = b.page_num
+
+            # rough page-scoped linking
+            for v in visuals_map.get(b.page_num, []):
+                cur_visual_ids.append(v.visual_index)
+            for t in tables_map.get(b.page_num, []):
+                cur_table_ids.append(t.table_index)
+
+            if kind == "heading":
+                flush_block_mode()
+                cur_heading = fl
+                cur_type = "section_body"
+                page_start = b.page_num
+                page_end = b.page_num
+                cur_text.append(text)
+                continue
+
+            if kind in ("exercise", "worked_example", "learning_objectives", "summary", "figure_caption", "table_caption", "table_like"):
+                flush_block_mode()
+                chunk_type = "table" if kind == "table_like" else kind
+                heading = fl if kind != "table_like" else (cur_heading or "Table Content")
+                embedding_text = _embedding_text_for_element_chunk(
+                    heading=heading,
+                    section_path=None,
+                    text=text,
+                    linked_visual_ids=list(dict.fromkeys(cur_visual_ids)),
+                    linked_table_ids=list(dict.fromkeys(cur_table_ids)),
+                )
+                chunks.append(
+                    Chunk(
+                        heading=heading,
+                        page_start=b.page_num,
+                        page_end=b.page_num,
+                        text=text,
+                        metadata={
+                            **base_meta,
+                            "chunk_type": chunk_type,
+                            "pedagogical_role": "reference" if chunk_type in {"table", "figure_caption", "table_caption"} else "activity",
+                            "page_start": b.page_num,
+                            "page_end": b.page_num,
+                            "token_count_estimate": estimate_token_count(embedding_text),
+                            "linked_visual_ids": list(dict.fromkeys(cur_visual_ids))[:10],
+                            "linked_table_ids": list(dict.fromkeys(cur_table_ids))[:10],
+                            "embedding_text": embedding_text,
+                            "needs_reembedding": False,
+                            "is_instructional": True,
+                            "is_assessment_content": chunk_type == "exercise",
+                            "sort_key": sort_counter,
+                            "review_priority": 20,
+                        },
+                    )
+                )
+                sort_counter += 10
+                cur_text = []
+                cur_visual_ids = []
+                cur_table_ids = []
+                page_start = None
+                page_end = None
+                continue
+
+            cur_text.append(text)
+            current_len = sum(len(t) for t in cur_text)
+            current_tokens = estimate_token_count("\n\n".join(cur_text))
+            if current_len > max_chars or current_tokens > 900:
+                flush_block_mode()
+                page_start = None
+                page_end = None
+
+        flush_block_mode()
+
+    chunks.sort(
+        key=lambda c: (
+            int(c.metadata.get("sort_key", 0)),
+            c.page_start,
+            c.page_end,
+            c.heading or "",
+        )
+    )
+
+    return chunks
+==================== ai-ingestion/worker/config.py ====================
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Settings:
+    database_url: str
+    rabbitmq_url: str
+
+    s3_endpoint: str
+    s3_access_key: str
+    s3_secret_key: str
+    s3_bucket: str
+    s3_use_path_style: bool
+
+    queue_name: str = "ingest_document"
+    tmp_dir: str = "/tmp/ai-ingestion"
+
+    # Embeddings
+    embedding_provider: str = "openai"   # openai | local | deepseek
+    openai_api_key: str = ""
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dims: int = 1536
+
+    # Rendering
+    render_pages: bool = True
+    render_visuals: bool = True
+    render_dpi: int = 144
+
+    # Structured extraction
+    extract_elements: bool = True
+    extract_tables: bool = True
+    extract_table_cells: bool = True
+
+    # Future OCR / vision hooks
+    enable_visual_ocr: bool = False
+    enable_equation_ocr: bool = False
+    enable_table_image_ocr: bool = False
+
+    # Chunking
+    chunk_max_chars: int = 3500
+    chunk_overlap_chars: int = 250
+    include_page_summaries: bool = True
+    include_visual_summaries: bool = True
+    include_table_summaries: bool = True
+
+    # DOC / DOCX conversion + preview
+    docx_preview_enabled: bool = True
+    docx_converter: str = "libreoffice"   # libreoffice | unoconv | custom
+    docx_preview_format: str = "pdf"      # pdf for rendered preview
+    docx_timeout_seconds: int = 180
+
+    # Processing version labels
+    extraction_version: str = "extract_v3_structured_multimodal"
+    layout_version: str = "layout_v1_elementized"
+    table_extraction_version: str = "table_v1_text_heuristic"
+    vision_version: str = "vision_v1_visual_regions"
+    chunking_version: str = "chunk_v3_element_aware"
+
+    # MQ behavior
+    requeue_on_error: bool = False
+
+
+def _env_bool(name: str, default: str = "false") -> bool:
+    return os.environ.get(name, default).lower() in ("1", "true", "yes", "on")
+
+
+def get_settings() -> Settings:
+    return Settings(
+        database_url=os.environ["DATABASE_URL"],
+        rabbitmq_url=os.environ["RABBITMQ_URL"],
+
+        s3_endpoint=os.environ["S3_ENDPOINT"],
+        s3_access_key=os.environ["S3_ACCESS_KEY"],
+        s3_secret_key=os.environ["S3_SECRET_KEY"],
+        s3_bucket=os.environ.get("S3_BUCKET", "lms-content"),
+        s3_use_path_style=_env_bool("S3_USE_PATH_STYLE", "true"),
+
+        queue_name=os.environ.get("QUEUE_NAME", "ingest_document"),
+        tmp_dir=os.environ.get("TMP_DIR", "/tmp/ai-ingestion"),
+
+        embedding_provider=os.environ.get("EMBEDDING_PROVIDER", "openai"),
+        openai_api_key=os.environ.get("OPENAI_API_KEY", ""),
+        embedding_model=os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small"),
+        embedding_dims=int(os.environ.get("EMBEDDING_DIMS", "1536")),
+
+        render_pages=_env_bool("RENDER_PAGES", "true"),
+        render_visuals=_env_bool("RENDER_VISUALS", "true"),
+        render_dpi=int(os.environ.get("RENDER_DPI", "144")),
+
+        extract_elements=_env_bool("EXTRACT_ELEMENTS", "true"),
+        extract_tables=_env_bool("EXTRACT_TABLES", "true"),
+        extract_table_cells=_env_bool("EXTRACT_TABLE_CELLS", "true"),
+
+        enable_visual_ocr=_env_bool("ENABLE_VISUAL_OCR", "false"),
+        enable_equation_ocr=_env_bool("ENABLE_EQUATION_OCR", "false"),
+        enable_table_image_ocr=_env_bool("ENABLE_TABLE_IMAGE_OCR", "false"),
+
+        chunk_max_chars=int(os.environ.get("CHUNK_MAX_CHARS", "3500")),
+        chunk_overlap_chars=int(os.environ.get("CHUNK_OVERLAP_CHARS", "250")),
+        include_page_summaries=_env_bool("INCLUDE_PAGE_SUMMARIES", "true"),
+        include_visual_summaries=_env_bool("INCLUDE_VISUAL_SUMMARIES", "true"),
+        include_table_summaries=_env_bool("INCLUDE_TABLE_SUMMARIES", "true"),
+
+        docx_preview_enabled=_env_bool("DOCX_PREVIEW_ENABLED", "true"),
+        docx_converter=os.environ.get("DOCX_CONVERTER", "libreoffice"),
+        docx_preview_format=os.environ.get("DOCX_PREVIEW_FORMAT", "pdf"),
+        docx_timeout_seconds=int(os.environ.get("DOCX_TIMEOUT_SECONDS", "180")),
+
+        extraction_version=os.environ.get("EXTRACTION_VERSION", "extract_v3_structured_multimodal"),
+        layout_version=os.environ.get("LAYOUT_VERSION", "layout_v1_elementized"),
+        table_extraction_version=os.environ.get("TABLE_EXTRACTION_VERSION", "table_v1_text_heuristic"),
+        vision_version=os.environ.get("VISION_VERSION", "vision_v1_visual_regions"),
+        chunking_version=os.environ.get("CHUNKING_VERSION", "chunk_v3_element_aware"),
+
+        requeue_on_error=_env_bool("REQUEUE_ON_ERROR", "false"),
+    )
+==================== ai-ingestion/worker/db.py ====================
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple, Any
+import json
+import psycopg
+from psycopg.rows import dict_row
+
+from worker.chunk import Chunk
+from worker.extract import PageRecord, Visual
+
+
+def get_conn(database_url: str):
+    return psycopg.connect(database_url, row_factory=dict_row)
+
+
+# -----------------------------------
+# Small helpers
+# -----------------------------------
+
+def _to_json(value: Any) -> str:
+    return json.dumps(value if value is not None else {}, ensure_ascii=False)
+
+
+def _safe_get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+# -----------------------------------
+# Document status / lifecycle helpers
+# -----------------------------------
+
+def update_doc_status(conn, doc_id: int, status: str, message: Optional[str] = None):
+    conn.execute(
+        """
+        UPDATE ai.source_documents
+        SET status = %s,
+            status_message = %s,
+            updated_at = now()
+        WHERE id = %s
+        """,
+        (status, message, doc_id),
+    )
+
+
+def update_document_conversion_fields(
+    conn,
+    doc_id: int,
+    conversion_status: Optional[str] = None,
+    conversion_message: Optional[str] = None,
+    derived_preview_storage_disk: Optional[str] = None,
+    derived_preview_bucket: Optional[str] = None,
+    derived_preview_storage_path: Optional[str] = None,
+    converted: bool = False,
+):
+    sets = ["updated_at = now()"]
+    params: List[object] = []
+
+    if conversion_status is not None:
+        sets.append("conversion_status = %s")
+        params.append(conversion_status)
+
+    if conversion_message is not None:
+        sets.append("conversion_message = %s")
+        params.append(conversion_message)
+
+    if derived_preview_storage_disk is not None:
+        sets.append("derived_preview_storage_disk = %s")
+        params.append(derived_preview_storage_disk)
+
+    if derived_preview_bucket is not None:
+        sets.append("derived_preview_bucket = %s")
+        params.append(derived_preview_bucket)
+
+    if derived_preview_storage_path is not None:
+        sets.append("derived_preview_storage_path = %s")
+        params.append(derived_preview_storage_path)
+
+    if converted:
+        sets.append("converted_at = now()")
+
+    params.append(doc_id)
+
+    conn.execute(
+        f"""
+        UPDATE ai.source_documents
+        SET {", ".join(sets)}
+        WHERE id = %s
+        """,
+        params,
+    )
+
+
+def update_document_processing_fields(
+    conn,
+    doc_id: int,
+    page_count: Optional[int] = None,
+    has_multimodal_content: Optional[bool] = None,
+    extraction_version: Optional[str] = None,
+    chunking_version: Optional[str] = None,
+    review_status: Optional[str] = None,
+    extracted: bool = False,
+    chunked: bool = False,
+    embedded: bool = False,
+
+    # New upgraded fields
+    layout_version: Optional[str] = None,
+    table_extraction_version: Optional[str] = None,
+    vision_version: Optional[str] = None,
+    has_tables_structured: Optional[bool] = None,
+    has_equations: Optional[bool] = None,
+    retrieval_readiness: Optional[str] = None,
+    layout_processed: bool = False,
+    tables_processed: bool = False,
+    vision_processed: bool = False,
+    last_reviewed_pass: bool = False,
+):
+    sets = ["updated_at = now()"]
+    params: List[object] = []
+
+    if page_count is not None:
+        sets.append("page_count = %s")
+        params.append(page_count)
+
+    if has_multimodal_content is not None:
+        sets.append("has_multimodal_content = %s")
+        params.append(has_multimodal_content)
+
+    if extraction_version is not None:
+        sets.append("extraction_version = %s")
+        params.append(extraction_version)
+
+    if chunking_version is not None:
+        sets.append("chunking_version = %s")
+        params.append(chunking_version)
+
+    if review_status is not None:
+        sets.append("review_status = %s")
+        params.append(review_status)
+
+    if layout_version is not None:
+        sets.append("layout_version = %s")
+        params.append(layout_version)
+
+    if table_extraction_version is not None:
+        sets.append("table_extraction_version = %s")
+        params.append(table_extraction_version)
+
+    if vision_version is not None:
+        sets.append("vision_version = %s")
+        params.append(vision_version)
+
+    if has_tables_structured is not None:
+        sets.append("has_tables_structured = %s")
+        params.append(has_tables_structured)
+
+    if has_equations is not None:
+        sets.append("has_equations = %s")
+        params.append(has_equations)
+
+    if retrieval_readiness is not None:
+        sets.append("retrieval_readiness = %s")
+        params.append(retrieval_readiness)
+
+    if extracted:
+        sets.append("extracted_at = now()")
+
+    if chunked:
+        sets.append("chunked_at = now()")
+
+    if embedded:
+        sets.append("embedded_at = now()")
+
+    if layout_processed:
+        sets.append("layout_processed_at = now()")
+
+    if tables_processed:
+        sets.append("tables_processed_at = now()")
+
+    if vision_processed:
+        sets.append("vision_processed_at = now()")
+
+    if last_reviewed_pass:
+        sets.append("last_reviewed_pass_at = now()")
+
+    params.append(doc_id)
+
+    conn.execute(
+        f"""
+        UPDATE ai.source_documents
+        SET {", ".join(sets)}
+        WHERE id = %s
+        """,
+        params,
+    )
+
+
+# -----------------------------------
+# Cleanup helpers
+# -----------------------------------
+
+def delete_existing_visual_links(conn, doc_id: int):
+    conn.execute(
+        """
+        DELETE FROM ai.source_chunk_visuals scv
+        USING ai.source_chunks sc
+        WHERE scv.chunk_id = sc.id
+          AND sc.source_document_id = %s
+        """,
+        (doc_id,),
+    )
+
+
+def delete_existing_table_links(conn, doc_id: int):
+    conn.execute(
+        """
+        DELETE FROM ai.source_chunk_tables sct
+        USING ai.source_chunks sc
+        WHERE sct.chunk_id = sc.id
+          AND sc.source_document_id = %s
+        """,
+        (doc_id,),
+    )
+
+
+def delete_existing_table_cells(conn, doc_id: int):
+    conn.execute(
+        """
+        DELETE FROM ai.source_table_cells stc
+        USING ai.source_tables st
+        WHERE stc.source_table_id = st.id
+          AND st.source_document_id = %s
+        """,
+        (doc_id,),
+    )
+
+
+def delete_existing_tables(conn, doc_id: int):
+    conn.execute(
+        "DELETE FROM ai.source_tables WHERE source_document_id = %s",
+        (doc_id,),
+    )
+
+
+def delete_existing_elements(conn, doc_id: int):
+    conn.execute(
+        "DELETE FROM ai.source_elements WHERE source_document_id = %s",
+        (doc_id,),
+    )
+
+
+def delete_existing_visuals(conn, doc_id: int):
+    conn.execute(
+        "DELETE FROM ai.source_visuals WHERE source_document_id = %s",
+        (doc_id,),
+    )
+
+
+def delete_existing_chunks(conn, doc_id: int):
+    conn.execute(
+        "DELETE FROM ai.source_chunks WHERE source_document_id = %s",
+        (doc_id,),
+    )
+
+
+def delete_existing_pages(conn, doc_id: int):
+    conn.execute(
+        "DELETE FROM ai.source_pages WHERE source_document_id = %s",
+        (doc_id,),
+    )
+
+
+# -----------------------------------
+# Insert pages
+# -----------------------------------
+
+def insert_pages(conn, doc_id: int, pages: List[PageRecord]) -> Dict[int, int]:
+    """
+    Insert source pages.
+    Returns:
+        page_id_map: {page_number -> source_pages.id}
+    """
+    page_id_map: Dict[int, int] = {}
+
+    for page in pages:
+        row = conn.execute(
+            """
+            INSERT INTO ai.source_pages
+              (
+                source_document_id,
+                page_number,
+                width,
+                height,
+                rotation,
+                text_content,
+                has_images,
+                has_tables,
+                has_diagrams,
+                render_storage_disk,
+                render_bucket,
+                render_path,
+                metadata,
+                created_at,
+                updated_at
+              )
+            VALUES
+              (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now(), now())
+            RETURNING id
+            """,
+            (
+                doc_id,
+                page.page_num,
+                page.width,
+                page.height,
+                page.rotation,
+                page.text_content,
+                page.has_images,
+                page.has_tables,
+                page.has_diagrams,
+                None,
+                None,
+                page.render_path,
+                _to_json(page.metadata),
+            ),
+        ).fetchone()
+
+        page_id_map[page.page_num] = int(row["id"])
+
+    return page_id_map
+
+
+# -----------------------------------
+# Insert elements
+# -----------------------------------
+
+def insert_elements(
+    conn,
+    doc_id: int,
+    elements: List[Any],
+    page_id_map: Dict[int, int],
+) -> Dict[int, int]:
+    """
+    Insert structured source elements.
+    Returns:
+        element_id_map: {element_index -> source_elements.id}
+    """
+    element_id_map: Dict[int, int] = {}
+    pending_parent_links: List[Tuple[int, int]] = []
+
+    for element in elements or []:
+        element_index = int(_safe_get(element, "element_index", 0))
+        page_number = _safe_get(element, "page_number")
+        page_id = page_id_map.get(page_number) if page_number is not None else None
+
+        bbox = _safe_get(element, "bbox", None)
+        metadata = _safe_get(element, "metadata", {}) or {}
+
+        row = conn.execute(
+            """
+            INSERT INTO ai.source_elements
+              (
+                source_document_id,
+                source_page_id,
+                parent_element_id,
+                element_index,
+                page_number,
+                element_type,
+                hierarchy_path,
+                heading_level,
+                title,
+                text,
+                normalized_text,
+                bbox,
+                reading_order,
+                is_structural,
+                is_instructional,
+                is_assessment_content,
+                status,
+                reviewed_by,
+                reviewed_at,
+                metadata,
+                created_at,
+                updated_at
+              )
+            VALUES
+              (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
+                %s, %s, %s, %s, %s, %s, %s::jsonb, now(), now()
+              )
+            RETURNING id
+            """,
+            (
+                doc_id,
+                page_id,
+                None,
+                element_index,
+                page_number,
+                _safe_get(element, "element_type", "paragraph"),
+                _safe_get(element, "hierarchy_path"),
+                _safe_get(element, "heading_level"),
+                _safe_get(element, "title"),
+                _safe_get(element, "text"),
+                _safe_get(element, "normalized_text"),
+                _to_json(bbox) if bbox is not None else _to_json(None),
+                int(_safe_get(element, "reading_order", 0) or 0),
+                bool(_safe_get(element, "is_structural", False)),
+                bool(_safe_get(element, "is_instructional", True)),
+                bool(_safe_get(element, "is_assessment_content", False)),
+                _safe_get(element, "status", "detected"),
+                _safe_get(element, "reviewed_by"),
+                _safe_get(element, "reviewed_at"),
+                _to_json(metadata),
+            ),
+        ).fetchone()
+
+        new_id = int(row["id"])
+        element_id_map[element_index] = new_id
+
+        parent_element_index = _safe_get(element, "parent_element_index")
+        if parent_element_index is not None:
+            pending_parent_links.append((new_id, int(parent_element_index)))
+
+    for child_id, parent_index in pending_parent_links:
+        parent_id = element_id_map.get(parent_index)
+        if parent_id:
+            conn.execute(
+                """
+                UPDATE ai.source_elements
+                SET parent_element_id = %s,
+                    updated_at = now()
+                WHERE id = %s
+                """,
+                (parent_id, child_id),
+            )
+
+    return element_id_map
+
+
+# -----------------------------------
+# Insert visuals
+# -----------------------------------
+
+def insert_visuals(
+    conn,
+    doc_id: int,
+    visuals: List[Visual],
+    page_id_map: Dict[int, int],
+) -> Dict[Tuple[int, int], int]:
+    """
+    Insert source visuals.
+    Returns:
+        visual_id_map: {(page_num, visual_index) -> source_visuals.id}
+    """
+    visual_id_map: Dict[Tuple[int, int], int] = {}
+
+    for visual in visuals:
+        page_id = page_id_map.get(visual.page_num)
+
+        bbox_json = {
+            "x0": visual.x0,
+            "y0": visual.y0,
+            "x1": visual.x1,
+            "y1": visual.y1,
+        }
+
+        metadata = visual.metadata or {}
+
+        reviewed_summary = metadata.get("reviewed_summary")
+        embedding_text = metadata.get("embedding_text")
+        pedagogical_role = metadata.get("pedagogical_role")
+        importance_level = metadata.get("importance_level", "medium")
+        ocr_text = metadata.get("ocr_text")
+        contains_labels = bool(metadata.get("contains_labels", False))
+        contains_text_in_image = bool(metadata.get("contains_text_in_image", False))
+        is_decorative = bool(metadata.get("is_decorative", False))
+        needs_reembedding = bool(metadata.get("needs_reembedding", False))
+
+        if not embedding_text:
+            embedding_text = (
+                reviewed_summary
+                or visual.caption_text
+                or visual.alt_text
+                or visual.surrounding_text
+            )
+
+        row = conn.execute(
+            """
+            INSERT INTO ai.source_visuals
+              (
+                source_document_id,
+                source_page_id,
+                visual_index,
+                is_manual,
+                source_origin,
+                visual_type,
+                pedagogical_role,
+                importance_level,
+                title,
+                caption_text,
+                alt_text,
+                ocr_text,
+                reviewed_summary,
+                embedding_text,
+                surrounding_text,
+                page_start,
+                page_end,
+                bbox,
+                storage_disk,
+                bucket,
+                storage_path,
+                contains_labels,
+                contains_text_in_image,
+                is_decorative,
+                needs_reembedding,
+                is_active,
+                status,
+                reviewed_by,
+                reviewed_at,
+                metadata,
+                created_at,
+                updated_at
+              )
+            VALUES
+              (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
+                now(), now()
+              )
+            RETURNING id
+            """,
+            (
+                doc_id,
+                page_id,
+                visual.visual_index,
+                bool(metadata.get("is_manual", False)),
+                metadata.get("source_origin", "detected"),
+                visual.visual_type,
+                pedagogical_role,
+                importance_level,
+                visual.title,
+                visual.caption_text,
+                visual.alt_text,
+                ocr_text,
+                reviewed_summary,
+                embedding_text,
+                visual.surrounding_text,
+                visual.page_num,
+                visual.page_num,
+                _to_json(bbox_json),
+                None,
+                None,
+                visual.storage_path,
+                contains_labels,
+                contains_text_in_image,
+                is_decorative,
+                needs_reembedding,
+                True,
+                metadata.get("status", "detected"),
+                metadata.get("reviewed_by"),
+                metadata.get("reviewed_at"),
+                _to_json(metadata),
+            ),
+        ).fetchone()
+
+        visual_id_map[(visual.page_num, visual.visual_index)] = int(row["id"])
+
+    return visual_id_map
+
+
+# -----------------------------------
+# Insert tables
+# -----------------------------------
+
+def insert_tables(
+    conn,
+    doc_id: int,
+    tables: List[Any],
+    page_id_map: Dict[int, int],
+    element_id_map: Optional[Dict[int, int]] = None,
+) -> Dict[Tuple[int, int], int]:
+    """
+    Insert structured tables.
+    Returns:
+        table_id_map: {(page_start, table_index) -> source_tables.id}
+    """
+    table_id_map: Dict[Tuple[int, int], int] = {}
+    element_id_map = element_id_map or {}
+
+    for table in tables or []:
+        table_index = int(_safe_get(table, "table_index", 0))
+        page_start = _safe_get(table, "page_start")
+        page_end = _safe_get(table, "page_end", page_start)
+        page_id = page_id_map.get(page_start) if page_start is not None else None
+
+        source_element_index = _safe_get(table, "source_element_index")
+        source_element_id = element_id_map.get(int(source_element_index)) if source_element_index is not None else None
+
+        headers_json = _safe_get(table, "headers_json")
+        rows_json = _safe_get(table, "rows_json")
+        normalized_text = _safe_get(table, "normalized_text")
+        reviewed_summary = _safe_get(table, "reviewed_summary")
+        embedding_text = _safe_get(table, "embedding_text")
+        caption_text = _safe_get(table, "caption_text")
+        bbox = _safe_get(table, "bbox")
+        metadata = _safe_get(table, "metadata", {}) or {}
+
+        if not embedding_text:
+            embedding_text = reviewed_summary or normalized_text or caption_text
+
+        row = conn.execute(
+            """
+            INSERT INTO ai.source_tables
+              (
+                source_document_id,
+                source_page_id,
+                source_element_id,
+                table_index,
+                is_manual,
+                source_origin,
+                page_start,
+                page_end,
+                title,
+                caption_text,
+                bbox,
+                headers_json,
+                rows_json,
+                normalized_text,
+                reviewed_summary,
+                embedding_text,
+                table_type,
+                pedagogical_role,
+                importance_level,
+                structure_confidence,
+                is_active,
+                needs_reembedding,
+                status,
+                reviewed_by,
+                reviewed_at,
+                metadata,
+                created_at,
+                updated_at
+              )
+            VALUES
+              (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, %s::jsonb,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, now(), now()
+              )
+            RETURNING id
+            """,
+            (
+                doc_id,
+                page_id,
+                source_element_id,
+                table_index,
+                bool(_safe_get(table, "is_manual", False)),
+                _safe_get(table, "source_origin", "detected"),
+                page_start,
+                page_end,
+                _safe_get(table, "title"),
+                caption_text,
+                _to_json(bbox) if bbox is not None else _to_json(None),
+                _to_json(headers_json) if headers_json is not None else _to_json(None),
+                _to_json(rows_json) if rows_json is not None else _to_json(None),
+                normalized_text,
+                reviewed_summary,
+                embedding_text,
+                _safe_get(table, "table_type", "data_table"),
+                _safe_get(table, "pedagogical_role"),
+                _safe_get(table, "importance_level", "medium"),
+                _safe_get(table, "structure_confidence"),
+                bool(_safe_get(table, "is_active", True)),
+                bool(_safe_get(table, "needs_reembedding", False)),
+                _safe_get(table, "status", "detected"),
+                _safe_get(table, "reviewed_by"),
+                _safe_get(table, "reviewed_at"),
+                _to_json(metadata),
+            ),
+        ).fetchone()
+
+        table_id = int(row["id"])
+        if page_start is not None:
+            table_id_map[(int(page_start), table_index)] = table_id
+
+    return table_id_map
+
+
+# -----------------------------------
+# Insert table cells
+# -----------------------------------
+
+def insert_table_cells(
+    conn,
+    tables: List[Any],
+    table_id_map: Dict[Tuple[int, int], int],
+) -> int:
+    inserted = 0
+
+    for table in tables or []:
+        page_start = _safe_get(table, "page_start")
+        table_index = int(_safe_get(table, "table_index", 0))
+        if page_start is None:
+            continue
+
+        source_table_id = table_id_map.get((int(page_start), table_index))
+        if not source_table_id:
+            continue
+
+        cells = _safe_get(table, "cells", []) or []
+        for cell in cells:
+            conn.execute(
+                """
+                INSERT INTO ai.source_table_cells
+                  (
+                    source_table_id,
+                    row_index,
+                    col_index,
+                    row_span,
+                    col_span,
+                    is_header,
+                    text,
+                    normalized_text,
+                    bbox,
+                    metadata,
+                    created_at,
+                    updated_at
+                  )
+                VALUES
+                  (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb, now(), now())
+                ON CONFLICT (source_table_id, row_index, col_index)
+                DO UPDATE SET
+                    row_span = EXCLUDED.row_span,
+                    col_span = EXCLUDED.col_span,
+                    is_header = EXCLUDED.is_header,
+                    text = EXCLUDED.text,
+                    normalized_text = EXCLUDED.normalized_text,
+                    bbox = EXCLUDED.bbox,
+                    metadata = EXCLUDED.metadata,
+                    updated_at = now()
+                """,
+                (
+                    source_table_id,
+                    int(_safe_get(cell, "row_index", 0)),
+                    int(_safe_get(cell, "col_index", 0)),
+                    int(_safe_get(cell, "row_span", 1)),
+                    int(_safe_get(cell, "col_span", 1)),
+                    bool(_safe_get(cell, "is_header", False)),
+                    _safe_get(cell, "text"),
+                    _safe_get(cell, "normalized_text"),
+                    _to_json(_safe_get(cell, "bbox")) if _safe_get(cell, "bbox") is not None else _to_json(None),
+                    _to_json(_safe_get(cell, "metadata", {})),
+                ),
+            )
+            inserted += 1
+
+    return inserted
+
+
+# -----------------------------------
+# Insert chunks
+# -----------------------------------
+
+def insert_chunks(
+    conn,
+    doc_id: int,
+    chunks: List[Chunk],
+    page_id_map: Dict[int, int],
+    element_id_map: Optional[Dict[int, int]] = None,
+) -> int:
+    inserted = 0
+    element_id_map = element_id_map or {}
+
+    for idx, ch in enumerate(chunks):
+        metadata = dict(ch.metadata or {})
+
+        chunk_type = metadata.get("chunk_type", "section_body")
+        token_count = metadata.get("token_count_estimate")
+        sort_key = metadata.get("sort_key", (idx + 1) * 10)
+
+        source_page_start_id = page_id_map.get(ch.page_start)
+        source_page_end_id = page_id_map.get(ch.page_end)
+
+        source_element_start_id = None
+        source_element_end_id = None
+
+        element_start_index = metadata.get("source_element_start_index")
+        element_end_index = metadata.get("source_element_end_index")
+
+        if element_start_index is not None:
+            source_element_start_id = element_id_map.get(int(element_start_index))
+        if element_end_index is not None:
+            source_element_end_id = element_id_map.get(int(element_end_index))
+
+        status = metadata.get("status", "approved")
+        is_manual = bool(metadata.get("is_manual", False))
+        is_active = bool(metadata.get("is_active", True))
+        review_notes = metadata.get("review_notes")
+
+        embedding_text = metadata.get("embedding_text") or ch.text
+        needs_reembedding = bool(metadata.get("needs_reembedding", False))
+        section_path = metadata.get("section_path")
+        pedagogical_role = metadata.get("pedagogical_role")
+        is_instructional = bool(metadata.get("is_instructional", True))
+        is_assessment_content = bool(metadata.get("is_assessment_content", chunk_type == "exercise"))
+        review_priority = int(metadata.get("review_priority", 0) or 0)
+
+        conn.execute(
+            """
+            INSERT INTO ai.source_chunks
+              (
+                source_document_id,
+                chunk_index,
+                heading,
+                section_path,
+                page_start,
+                page_end,
+                text,
+                embedding_text,
+                needs_reembedding,
+                metadata,
+                chunk_type,
+                pedagogical_role,
+                is_instructional,
+                is_assessment_content,
+                status,
+                is_manual,
+                is_active,
+                review_notes,
+                reviewed_by,
+                reviewed_at,
+                parent_chunk_id,
+                source_page_start_id,
+                source_page_end_id,
+                source_element_start_id,
+                source_element_end_id,
+                token_count,
+                sort_key,
+                review_priority,
+                created_at,
+                updated_at
+              )
+            VALUES
+              (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s, %s, %s, now(), now()
+              )
+            """,
+            (
+                doc_id,
+                idx,
+                ch.heading,
+                section_path,
+                ch.page_start,
+                ch.page_end,
+                ch.text,
+                embedding_text,
+                needs_reembedding,
+                _to_json(metadata),
+                chunk_type,
+                pedagogical_role,
+                is_instructional,
+                is_assessment_content,
+                status,
+                is_manual,
+                is_active,
+                review_notes,
+                None,
+                None,
+                None,
+                source_page_start_id,
+                source_page_end_id,
+                source_element_start_id,
+                source_element_end_id,
+                token_count,
+                sort_key,
+                review_priority,
+            ),
+        )
+        inserted += 1
+
+    return inserted
+
+
+# -----------------------------------
+# Link chunks to visuals
+# -----------------------------------
+
+def link_chunks_to_visuals(
+    conn,
+    doc_id: int,
+    visual_id_map: Dict[Tuple[int, int], int],
+) -> int:
+    """
+    Transitional behavior:
+    - first try linked_visual_ids as real ai.source_visuals.id values
+    - if not found, fall back to legacy visual_index scoped by page_start
+    """
+    rows = conn.execute(
+        """
+        SELECT id, page_start, metadata
+        FROM ai.source_chunks
+        WHERE source_document_id = %s
+        """,
+        (doc_id,),
+    ).fetchall()
+
+    inserted = 0
+
+    for row in rows:
+        chunk_id = int(row["id"])
+        page_start = int(row["page_start"])
+        metadata = row["metadata"] or {}
+
+        linked_visual_ids = metadata.get("linked_visual_ids", []) or []
+        if not isinstance(linked_visual_ids, list):
+            continue
+
+        sort_order = 0
+        for ref in linked_visual_ids:
+            try:
+                ref_int = int(ref)
+            except Exception:
+                continue
+
+            visual_id = None
+
+            existing = conn.execute(
+                """
+                SELECT id
+                FROM ai.source_visuals
+                WHERE id = %s
+                  AND source_document_id = %s
+                """,
+                (ref_int, doc_id),
+            ).fetchone()
+
+            if existing:
+                visual_id = int(existing["id"])
+            else:
+                visual_id = visual_id_map.get((page_start, ref_int))
+
+            if not visual_id:
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO ai.source_chunk_visuals
+                  (chunk_id, visual_id, relation_type, sort_order, metadata, created_at, updated_at)
+                VALUES
+                  (%s, %s, %s, %s, %s::jsonb, now(), now())
+                ON CONFLICT DO NOTHING
+                """,
+                (
+                    chunk_id,
+                    visual_id,
+                    "supporting_figure",
+                    sort_order,
+                    _to_json({}),
+                ),
+            )
+            inserted += 1
+            sort_order += 10
+
+    return inserted
+
+
+# -----------------------------------
+# Link chunks to tables
+# -----------------------------------
+
+def link_chunks_to_tables(
+    conn,
+    doc_id: int,
+    table_id_map: Dict[Tuple[int, int], int],
+) -> int:
+    """
+    Transitional behavior:
+    - first try linked_table_ids as real ai.source_tables.id values
+    - if not found, fall back to legacy table_index scoped by page_start
+    """
+    rows = conn.execute(
+        """
+        SELECT id, page_start, metadata
+        FROM ai.source_chunks
+        WHERE source_document_id = %s
+        """,
+        (doc_id,),
+    ).fetchall()
+
+    inserted = 0
+
+    for row in rows:
+        chunk_id = int(row["id"])
+        page_start = int(row["page_start"])
+        metadata = row["metadata"] or {}
+
+        linked_table_ids = metadata.get("linked_table_ids", []) or []
+        if not isinstance(linked_table_ids, list):
+            continue
+
+        sort_order = 0
+        for ref in linked_table_ids:
+            try:
+                ref_int = int(ref)
+            except Exception:
+                continue
+
+            table_id = None
+
+            existing = conn.execute(
+                """
+                SELECT id
+                FROM ai.source_tables
+                WHERE id = %s
+                  AND source_document_id = %s
+                """,
+                (ref_int, doc_id),
+            ).fetchone()
+
+            if existing:
+                table_id = int(existing["id"])
+            else:
+                table_id = table_id_map.get((page_start, ref_int))
+
+            if not table_id:
+                continue
+
+            conn.execute(
+                """
+                INSERT INTO ai.source_chunk_tables
+                  (chunk_id, table_id, relation_type, sort_order, metadata, created_at, updated_at)
+                VALUES
+                  (%s, %s, %s, %s, %s::jsonb, now(), now())
+                ON CONFLICT DO NOTHING
+                """,
+                (
+                    chunk_id,
+                    table_id,
+                    "supporting_table",
+                    sort_order,
+                    _to_json({}),
+                ),
+            )
+            inserted += 1
+            sort_order += 10
+
+    return inserted
+
+
+# -----------------------------------
+# Embeddings helpers
+# -----------------------------------
+
+def fetch_chunk_texts_for_embedding(conn, doc_id: int) -> List[Tuple[int, str]]:
+    rows = conn.execute(
+        """
+        SELECT id, COALESCE(NULLIF(embedding_text, ''), text) AS embed_text
+        FROM ai.source_chunks
+        WHERE source_document_id = %s
+          AND is_active = true
+          AND status = 'approved'
+        ORDER BY sort_key ASC, chunk_index ASC, id ASC
+        """,
+        (doc_id,),
+    ).fetchall()
+
+    return [(int(r["id"]), (r["embed_text"] or "")) for r in rows]
+
+
+def fetch_chunk_texts_needing_reembedding(conn, doc_id: int) -> List[Tuple[int, str]]:
+    rows = conn.execute(
+        """
+        SELECT id, COALESCE(NULLIF(embedding_text, ''), text) AS embed_text
+        FROM ai.source_chunks
+        WHERE source_document_id = %s
+          AND is_active = true
+          AND status = 'approved'
+          AND needs_reembedding = true
+        ORDER BY sort_key ASC, chunk_index ASC, id ASC
+        """,
+        (doc_id,),
+    ).fetchall()
+
+    return [(int(r["id"]), (r["embed_text"] or "")) for r in rows]
+
+
+def mark_chunks_reembedded(conn, chunk_ids: List[int]):
+    if not chunk_ids:
+        return
+
+    conn.execute(
+        """
+        UPDATE ai.source_chunks
+        SET needs_reembedding = false,
+            updated_at = now()
+        WHERE id = ANY(%s)
+        """,
+        (chunk_ids,),
+    )
+
+
+def deactivate_existing_embeddings(conn, chunk_ids: List[int], model: str):
+    if not chunk_ids:
+        return
+
+    conn.execute(
+        """
+        UPDATE ai.chunk_embeddings
+        SET is_active = false,
+            updated_at = now()
+        WHERE chunk_id = ANY(%s)
+          AND model = %s
+          AND is_active = true
+        """,
+        (chunk_ids, model),
+    )
+
+
+def insert_embeddings(conn, rows: List[Tuple[int, str, int, str]]):
+    for chunk_id, model, dims, vec_literal in rows:
+        conn.execute(
+            """
+            INSERT INTO ai.chunk_embeddings
+              (chunk_id, model, dims, embedding, is_active, metadata, created_at, updated_at)
+            VALUES
+              (%s, %s, %s, %s::vector, true, %s::jsonb, now(), now())
+            """,
+            (
+                chunk_id,
+                model,
+                dims,
+                vec_literal,
+                _to_json({}),
+            ),
+        )
+
+
+# -----------------------------------
+# Optional backwards-compatible alias
+# -----------------------------------
+
+def fetch_chunk_texts(conn, doc_id: int) -> List[Tuple[int, str]]:
+    return fetch_chunk_texts_for_embedding(conn, doc_id)
+==================== ai-ingestion/worker/embed.py ====================
+from __future__ import annotations
+
+from typing import List, Optional
+import requests
+
+
+OPENAI_EMBEDDINGS_URL = "https://api.openai.com/v1/embeddings"
+
+
+def _normalize_embedding_text(text: Optional[str]) -> str:
+    """
+    Clean text before embedding.
+    We keep this light so we do not accidentally destroy educational meaning.
+    """
+    if text is None:
+        return ""
+
+    text = str(text).replace("\x00", " ")
+    text = "\n".join(line.rstrip() for line in text.splitlines())
+    text = text.strip()
+    return text
+
+
+def _validate_texts(texts: List[str]) -> List[str]:
+    cleaned = [_normalize_embedding_text(t) for t in texts]
+
+    # Keep list length/order stable because caller expects 1:1 alignment.
+    # Replace truly empty texts with a minimal placeholder so API shape stays stable.
+    # This is safer than dropping rows silently.
+    return [t if t else "[empty]" for t in cleaned]
+
+
+def _chunk_list(items: List[str], batch_size: int) -> List[List[str]]:
+    if batch_size <= 0:
+        raise ValueError("batch_size must be > 0")
+    return [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
+
+
+def embed_texts_openai(
+    api_key: str,
+    model: str,
+    texts: List[str],
+    timeout: int = 60,
+    batch_size: int = 128,
+) -> List[List[float]]:
+    """
+    Embed texts using OpenAI embeddings API.
+
+    Returns:
+        list of embedding vectors in the same order as input texts
+    """
+    if not api_key:
+        raise RuntimeError("OPENAI_API_KEY is missing (required for embeddings)")
+
+    if not model:
+        raise RuntimeError("Embedding model is required")
+
+    if not texts:
+        return []
+
+    cleaned_texts = _validate_texts(texts)
+    all_vectors: List[List[float]] = []
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    for batch in _chunk_list(cleaned_texts, batch_size):
+        payload = {
+            "model": model,
+            "input": batch,
+        }
+
+        try:
+            response = requests.post(
+                OPENAI_EMBEDDINGS_URL,
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+            )
+        except requests.RequestException as e:
+            raise RuntimeError(f"OpenAI embeddings request failed: {e}") from e
+
+        if response.status_code >= 300:
+            raise RuntimeError(
+                f"OpenAI embeddings failed ({response.status_code}): {response.text}"
+            )
+
+        try:
+            data = response.json()
+        except ValueError as e:
+            raise RuntimeError("OpenAI embeddings returned invalid JSON") from e
+
+        if "data" not in data or not isinstance(data["data"], list):
+            raise RuntimeError(f"Unexpected OpenAI embeddings response: {data}")
+
+        batch_vectors = [
+            item["embedding"]
+            for item in sorted(data["data"], key=lambda x: x["index"])
+        ]
+
+        if len(batch_vectors) != len(batch):
+            raise RuntimeError(
+                f"Embedding count mismatch: expected {len(batch)}, got {len(batch_vectors)}"
+            )
+
+        all_vectors.extend(batch_vectors)
+
+    if len(all_vectors) != len(cleaned_texts):
+        raise RuntimeError(
+            f"Embedding count mismatch: expected {len(cleaned_texts)}, got {len(all_vectors)}"
+        )
+
+    return all_vectors
+
+
+def embed_texts(
+    provider: str,
+    openai_api_key: str,
+    model: str,
+    texts: List[str],
+    *,
+    timeout: int = 60,
+    batch_size: int = 128,
+) -> List[List[float]]:
+    """
+    Provider dispatcher.
+
+    Supported providers:
+    - openai
+    """
+    provider = (provider or "openai").lower().strip()
+
+    if not texts:
+        return []
+
+    if provider == "openai":
+        return embed_texts_openai(
+            api_key=openai_api_key,
+            model=model,
+            texts=texts,
+            timeout=timeout,
+            batch_size=batch_size,
+        )
+
+    raise RuntimeError(f"Embedding provider not implemented: {provider}")
+==================== ai-ingestion/worker/extract.py ====================
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+import fitz  # PyMuPDF
+
+
+# -----------------------------
+# Data models
+# -----------------------------
+
+@dataclass
+class Block:
+    page_num: int  # 1-based PDF page number
+    text: str
+
+    # geometry
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    # source metadata
+    block_no: int
+    block_type: str  # text|caption_candidate|table_candidate|other
+    reading_order: int
+
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PageRecord:
+    page_num: int
+    width: int
+    height: int
+    rotation: int
+    text_content: str
+    has_images: bool
+    has_tables: bool
+    has_diagrams: bool
+    render_path: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Visual:
+    page_num: int
+    visual_index: int
+    visual_type: str  # figure|diagram|chart|photo|map|table_image|equation_image|other
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    caption_text: Optional[str] = None
+    title: Optional[str] = None
+    alt_text: Optional[str] = None
+    surrounding_text: Optional[str] = None
+    storage_path: Optional[str] = None
+
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ElementRecord:
+    element_index: int
+    page_number: int
+    element_type: str  # heading|paragraph|list|list_item|table|figure|caption|equation|activity|question|answer|note|callout|example|subheading
+    text: Optional[str]
+
+    title: Optional[str] = None
+    normalized_text: Optional[str] = None
+    hierarchy_path: Optional[str] = None
+    heading_level: Optional[int] = None
+
+    x0: float = 0.0
+    y0: float = 0.0
+    x1: float = 0.0
+    y1: float = 0.0
+
+    reading_order: int = 0
+    parent_element_index: Optional[int] = None
+
+    is_structural: bool = False
+    is_instructional: bool = True
+    is_assessment_content: bool = False
+
+    status: str = "detected"
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def bbox(self) -> Dict[str, float]:
+        return {
+            "x0": self.x0,
+            "y0": self.y0,
+            "x1": self.x1,
+            "y1": self.y1,
+        }
+
+
+@dataclass
+class TableCellRecord:
+    row_index: int
+    col_index: int
+    text: Optional[str]
+
+    row_span: int = 1
+    col_span: int = 1
+    is_header: bool = False
+
+    x0: float = 0.0
+    y0: float = 0.0
+    x1: float = 0.0
+    y1: float = 0.0
+
+    normalized_text: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def bbox(self) -> Dict[str, float]:
+        return {
+            "x0": self.x0,
+            "y0": self.y0,
+            "x1": self.x1,
+            "y1": self.y1,
+        }
+
+
+@dataclass
+class TableRecord:
+    table_index: int
+    page_start: int
+    page_end: int
+
+    title: Optional[str] = None
+    caption_text: Optional[str] = None
+
+    headers_json: Optional[List[str]] = None
+    rows_json: Optional[List[List[str]]] = None
+
+    normalized_text: Optional[str] = None
+    reviewed_summary: Optional[str] = None
+    embedding_text: Optional[str] = None
+
+    table_type: str = "data_table"
+    pedagogical_role: Optional[str] = None
+    importance_level: str = "medium"
+
+    x0: float = 0.0
+    y0: float = 0.0
+    x1: float = 0.0
+    y1: float = 0.0
+
+    source_element_index: Optional[int] = None
+    is_active: bool = True
+    needs_reembedding: bool = False
+    status: str = "detected"
+
+    cells: List[TableCellRecord] = field(default_factory=list)
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def bbox(self) -> Dict[str, float]:
+        return {
+            "x0": self.x0,
+            "y0": self.y0,
+            "x1": self.x1,
+            "y1": self.y1,
+        }
+
+
+@dataclass
+class DocumentExtraction:
+    pages: List[PageRecord]
+    blocks: List[Block]
+    visuals: List[Visual]
+    elements: List[ElementRecord]
+    tables: List[TableRecord]
+
+
+# -----------------------------
+# Heuristics / regexes
+# -----------------------------
+
+CAPTION_RE = re.compile(
+    r"^\s*(figure|fig\.?|diagram|chart|map|image|photo|plate|table)\s*[\dA-Za-z\.\-:]*\s+.+$",
+    re.IGNORECASE,
+)
+
+TABLE_CAPTION_RE = re.compile(
+    r"^\s*(table)\s*[\dA-Za-z\.\-:]*\s+.+$",
+    re.IGNORECASE,
+)
+
+TABLE_HINT_RE = re.compile(r"\b(table|tabular)\b", re.IGNORECASE)
+DIAGRAM_HINT_RE = re.compile(r"\b(diagram|flowchart|illustration|graph|plot|map)\b", re.IGNORECASE)
+
+HEADING_NUMBERED_RE = re.compile(r"^\s*\d+(\.\d+)*\s+.+$")
+HEADING_SHORT_RE = re.compile(r"^[A-Z][A-Za-z0-9,\-\(\)\/ ]{1,100}$")
+ALL_CAPS_HEADING_RE = re.compile(r"^[A-Z0-9\s\-\(\):,]{3,120}$")
+
+OBJECTIVE_RE = re.compile(
+    r"^\s*(objective|objectives|learning outcome|learning outcomes)\b",
+    re.IGNORECASE,
+)
+SUMMARY_RE = re.compile(r"^\s*(summary|key points|recap)\b", re.IGNORECASE)
+EXERCISE_RE = re.compile(r"^\s*(exercise|activity|practice)\s+\d+(\.\d+)?", re.IGNORECASE)
+EXAMPLE_RE = re.compile(r"^\s*(example|worked example)\s+\d+(\.\d+)?", re.IGNORECASE)
+QUESTION_RE = re.compile(r"^\s*(\(?[a-zA-Z0-9]+\)|\d+[\.\)])\s+.+$")
+NOTE_RE = re.compile(r"^\s*(note|remember|important|key idea)\b", re.IGNORECASE)
+
+BULLET_RE = re.compile(r"^\s*(?:[-•●◦▪‣*]|\d+[\.\)]|[a-zA-Z][\.\)])\s+")
+TABLE_SPLIT_RE = re.compile(r"\t+|\s{2,}|\s+\|\s+|\|")
+
+
+# -----------------------------
+# Helpers
+# -----------------------------
+
+def _ensure_dir(path: Optional[str]) -> None:
+    if path:
+        os.makedirs(path, exist_ok=True)
+
+
+def _normalize_text(text: str) -> str:
+    text = (text or "").strip()
+    if not text:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return "\n".join(lines).strip()
+
+
+def _normalize_space(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def _extract_text_from_text_block(block: Dict[str, Any]) -> str:
+    """
+    PyMuPDF dict block -> normalized text.
+    """
+    lines_out: List[str] = []
+
+    for line in block.get("lines", []):
+        spans = line.get("spans", [])
+        line_text = "".join(span.get("text", "") for span in spans)
+        line_text = line_text.strip()
+        if line_text:
+            lines_out.append(line_text)
+
+    return _normalize_text("\n".join(lines_out))
+
+
+def _extract_line_texts_from_text_block(block: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    for line in block.get("lines", []):
+        spans = line.get("spans", [])
+        line_text = "".join(span.get("text", "") for span in spans).strip()
+        if line_text:
+            out.append(line_text)
+    return out
+
+
+def _bbox_to_tuple(bbox: List[float]) -> Tuple[float, float, float, float]:
+    if not bbox or len(bbox) != 4:
+        return 0.0, 0.0, 0.0, 0.0
+    return float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+
+
+def _looks_like_caption(text: str) -> bool:
+    if not text:
+        return False
+    return bool(CAPTION_RE.match(text.strip()))
+
+
+def _looks_like_table_caption(text: str) -> bool:
+    if not text:
+        return False
+    return bool(TABLE_CAPTION_RE.match(text.strip()))
+
+
+def _looks_like_table_text(text: str) -> bool:
+    if not text:
+        return False
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return False
+
+    score = 0
+    for ln in lines[:8]:
+        if "|" in ln:
+            score += 2
+        elif "\t" in ln:
+            score += 2
+        elif len(TABLE_SPLIT_RE.split(ln)) >= 3:
+            score += 1
+
+    return score >= 2
+
+
+def _split_table_line(line: str) -> List[str]:
+    raw = [part.strip() for part in TABLE_SPLIT_RE.split(line) if part.strip()]
+    return raw
+
+
+def _block_line_density(text: str) -> float:
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return 0.0
+    return len(lines) / max(1.0, len(text) / 80.0)
+
+
+def _guess_visual_type(caption_text: Optional[str], surrounding_text: Optional[str]) -> str:
+    hay = " ".join([caption_text or "", surrounding_text or ""]).strip()
+
+    if not hay:
+        return "figure"
+
+    if re.search(r"\b(map)\b", hay, re.IGNORECASE):
+        return "map"
+    if re.search(r"\b(chart|graph|plot)\b", hay, re.IGNORECASE):
+        return "chart"
+    if re.search(r"\b(photo|image|photograph)\b", hay, re.IGNORECASE):
+        return "photo"
+    if re.search(r"\b(table)\b", hay, re.IGNORECASE):
+        return "table_image"
+    if re.search(r"\b(equation|formula)\b", hay, re.IGNORECASE):
+        return "equation_image"
+    if re.search(r"\b(diagram|illustration|flowchart)\b", hay, re.IGNORECASE):
+        return "diagram"
+
+    return "figure"
+
+
+def _nearest_caption_for_visual(
+    visual_bbox: Tuple[float, float, float, float],
+    caption_blocks: List[Block],
+    page_height: float,
+) -> Optional[Block]:
+    """
+    Pick the nearest caption candidate above or below the visual on the same page.
+    """
+    vx0, vy0, vx1, vy1 = visual_bbox
+    threshold = max(80.0, page_height * 0.08)
+
+    best: Optional[Tuple[float, Block]] = None
+
+    for block in caption_blocks:
+        overlap = min(vx1, block.x1) - max(vx0, block.x0)
+        if overlap < 0:
+            overlap = 0
+
+        visual_width = max(1.0, vx1 - vx0)
+        overlap_ratio = overlap / visual_width
+
+        if overlap_ratio < 0.20:
+            continue
+
+        if block.y0 >= vy1:
+            dist = block.y0 - vy1
+        elif block.y1 <= vy0:
+            dist = vy0 - block.y1
+        else:
+            continue
+
+        if dist > threshold:
+            continue
+
+        if best is None or dist < best[0]:
+            best = (dist, block)
+
+    return best[1] if best else None
+
+
+def _nearest_surrounding_text(
+    visual_bbox: Tuple[float, float, float, float],
+    text_blocks: List[Block],
+    max_blocks: int = 3,
+) -> str:
+    vx0, vy0, vx1, vy1 = visual_bbox
+
+    scored: List[Tuple[float, Block]] = []
+
+    for block in text_blocks:
+        bx = (block.x0 + block.x1) / 2
+        by = (block.y0 + block.y1) / 2
+        vx = (vx0 + vx1) / 2
+        vy = (vy0 + vy1) / 2
+
+        dist = ((bx - vx) ** 2 + (by - vy) ** 2) ** 0.5
+        scored.append((dist, block))
+
+    scored.sort(key=lambda x: x[0])
+
+    selected = [b.text for _, b in scored[:max_blocks] if b.text]
+    return "\n\n".join(selected).strip()
+
+
+def _render_page(page: fitz.Page, out_path: str, dpi: int = 144) -> None:
+    zoom = dpi / 72.0
+    matrix = fitz.Matrix(zoom, zoom)
+    pix = page.get_pixmap(matrix=matrix, alpha=False)
+    pix.save(out_path)
+
+
+def _render_clip(page: fitz.Page, bbox: Tuple[float, float, float, float], out_path: str, dpi: int = 144) -> None:
+    zoom = dpi / 72.0
+    matrix = fitz.Matrix(zoom, zoom)
+    rect = fitz.Rect(*bbox)
+    pix = page.get_pixmap(matrix=matrix, clip=rect, alpha=False)
+    pix.save(out_path)
+
+
+def _is_likely_heading(
+    text: str,
+    page_width: float,
+    x0: float,
+    x1: float,
+    line_count: int,
+    avg_font_size: Optional[float],
+    page_text_block_index: int,
+) -> Tuple[bool, Optional[int]]:
+    text_norm = _normalize_space(text)
+    if not text_norm:
+        return False, None
+
+    # Too long -> rarely a heading
+    if len(text_norm) > 140:
+        return False, None
+
+    # Strong numbered heading
+    if HEADING_NUMBERED_RE.match(text_norm):
+        level = text_norm.split(" ", 1)[0].count(".") + 1
+        return True, max(1, min(level, 6))
+
+    # First block and visually compact
+    if (
+        page_text_block_index <= 2
+        and line_count <= 2
+        and avg_font_size is not None
+        and avg_font_size >= 13.0
+    ):
+        return True, 1
+
+    width_ratio = (x1 - x0) / max(1.0, page_width)
+
+    if (
+        line_count <= 2
+        and width_ratio <= 0.85
+        and (
+            HEADING_SHORT_RE.match(text_norm)
+            or ALL_CAPS_HEADING_RE.match(text_norm)
+        )
+    ):
+        if avg_font_size is not None and avg_font_size >= 12.0:
+            return True, 2
+        if avg_font_size is None:
+            return True, 2
+
+    return False, None
+
+
+def _classify_text_element_type(text: str, is_heading: bool) -> str:
+    t = _normalize_space(text)
+    if not t:
+        return "paragraph"
+
+    if is_heading:
+        if HEADING_NUMBERED_RE.match(t):
+            return "subheading"
+        return "heading"
+
+    if _looks_like_table_caption(t):
+        return "caption"
+
+    if OBJECTIVE_RE.match(t):
+        return "note"
+
+    if SUMMARY_RE.match(t):
+        return "note"
+
+    if EXERCISE_RE.match(t):
+        return "activity"
+
+    if EXAMPLE_RE.match(t):
+        return "example"
+
+    if QUESTION_RE.match(t):
+        return "question"
+
+    if NOTE_RE.match(t):
+        return "note"
+
+    if BULLET_RE.match(t):
+        return "list_item"
+
+    if _looks_like_table_text(t):
+        return "table"
+
+    return "paragraph"
+
+
+def _guess_instructional_flags(element_type: str, text: Optional[str]) -> Tuple[bool, bool]:
+    et = element_type or "paragraph"
+    t = _normalize_space(text or "")
+
+    is_instructional = True
+    is_assessment = False
+
+    if et in {"question"}:
+        is_assessment = True
+    elif et in {"activity"} and EXERCISE_RE.match(t):
+        is_assessment = True
+    elif "past paper" in t.lower():
+        is_assessment = True
+
+    return is_instructional, is_assessment
+
+
+def _make_normalized_table_text(title: Optional[str], caption: Optional[str], headers: List[str], rows: List[List[str]]) -> str:
+    parts: List[str] = []
+
+    if title:
+        parts.append(f"Table title: {title}.")
+    if caption and caption != title:
+        parts.append(f"Caption: {caption}.")
+
+    if headers:
+        parts.append("Columns: " + " | ".join(headers) + ".")
+
+    for i, row in enumerate(rows, start=1):
+        if row:
+            parts.append(f"Row {i}: " + " | ".join(row) + ".")
+
+    return "\n".join(parts).strip()
+
+
+def _table_type_from_content(caption_text: Optional[str], headers: List[str], rows: List[List[str]]) -> str:
+    hay = " ".join([caption_text or "", " ".join(headers)]).lower()
+
+    if "marking" in hay or "score" in hay or "grade" in hay:
+        return "marking_scheme"
+    if "schedule" in hay or "timetable" in hay:
+        return "schedule"
+    if "compare" in hay or "comparison" in hay:
+        return "comparison_table"
+    if "formula" in hay:
+        return "formula_table"
+
+    return "data_table"
+
+
+def _build_table_from_text_block(
+    page_num: int,
+    table_index: int,
+    block: Block,
+    caption_block: Optional[Block],
+    source_element_index: Optional[int],
+) -> Optional[TableRecord]:
+    lines = [ln.strip() for ln in block.text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+
+    parsed_rows: List[List[str]] = []
+    for ln in lines:
+        parts = _split_table_line(ln)
+        if len(parts) >= 2:
+            parsed_rows.append(parts)
+
+    if len(parsed_rows) < 2:
+        return None
+
+    max_cols = max(len(r) for r in parsed_rows)
+    if max_cols < 2:
+        return None
+
+    normalized_rows = []
+    for row in parsed_rows:
+        padded = row + [""] * (max_cols - len(row))
+        normalized_rows.append(padded)
+
+    headers = normalized_rows[0]
+    body_rows = normalized_rows[1:]
+
+    cells: List[TableCellRecord] = []
+    for r_idx, row in enumerate(normalized_rows):
+        for c_idx, value in enumerate(row):
+            cells.append(
+                TableCellRecord(
+                    row_index=r_idx,
+                    col_index=c_idx,
+                    text=value,
+                    normalized_text=_normalize_space(value),
+                    is_header=(r_idx == 0),
+                    x0=block.x0,
+                    y0=block.y0,
+                    x1=block.x1,
+                    y1=block.y1,
+                    metadata={},
+                )
+            )
+
+    caption_text = caption_block.text if caption_block else None
+    title = caption_text or "Table"
+
+    normalized_text = _make_normalized_table_text(title, caption_text, headers, body_rows)
+    table_type = _table_type_from_content(caption_text, headers, body_rows)
+
+    return TableRecord(
+        table_index=table_index,
+        page_start=page_num,
+        page_end=page_num,
+        title=title,
+        caption_text=caption_text,
+        headers_json=headers,
+        rows_json=body_rows,
+        normalized_text=normalized_text,
+        reviewed_summary=None,
+        embedding_text=normalized_text,
+        table_type=table_type,
+        pedagogical_role="reference",
+        importance_level="high",
+        x0=block.x0,
+        y0=block.y0,
+        x1=block.x1,
+        y1=block.y1,
+        source_element_index=source_element_index,
+        is_active=True,
+        needs_reembedding=False,
+        status="detected",
+        cells=cells,
+        metadata={
+            "source": "text_block_table_heuristic",
+            "caption_text": caption_text,
+        },
+    )
+
+
+# -----------------------------
+# Main extraction
+# -----------------------------
+
+def extract_document(
+    pdf_path: str,
+    render_page_dir: Optional[str] = None,
+    render_visual_dir: Optional[str] = None,
+    render_pages: bool = False,
+    render_visuals: bool = False,
+    dpi: int = 144,
+) -> DocumentExtraction:
+    """
+    Structured extraction pass:
+    - pages
+    - text blocks with coordinates
+    - visuals
+    - structured elements
+    - table records + cells
+    - optional page/visual rendering
+    """
+    _ensure_dir(render_page_dir if render_pages else None)
+    _ensure_dir(render_visual_dir if render_visuals else None)
+
+    doc = fitz.open(pdf_path)
+
+    pages: List[PageRecord] = []
+    blocks: List[Block] = []
+    visuals: List[Visual] = []
+    elements: List[ElementRecord] = []
+    tables: List[TableRecord] = []
+
+    global_reading_order = 0
+    global_element_index = 0
+
+    current_heading_stack: List[Tuple[int, str, int]] = []  # (level, text, element_index)
+
+    for p in range(len(doc)):
+        page = doc[p]
+        page_num = p + 1
+        page_width = int(page.rect.width)
+        page_height = int(page.rect.height)
+        page_rotation = int(page.rotation)
+
+        page_render_path: Optional[str] = None
+        if render_pages and render_page_dir:
+            page_render_path = os.path.join(render_page_dir, f"page_{page_num:04d}.png")
+            _render_page(page, page_render_path, dpi=dpi)
+
+        text_dict = page.get_text("dict", sort=True)
+        raw_blocks = text_dict.get("blocks", [])
+
+        page_text_blocks: List[Block] = []
+        page_caption_blocks: List[Block] = []
+        page_table_blocks: List[Block] = []
+        page_visuals: List[Visual] = []
+
+        visual_index = 0
+        table_index = 0
+        page_text_block_index = 0
+        all_page_text: List[str] = []
+
+        has_images = False
+        has_tables = False
+        has_diagrams = False
+        has_equations = False
+
+        for block_no, raw_block in enumerate(raw_blocks):
+            block_type_num = raw_block.get("type", -1)
+            bbox = raw_block.get("bbox", [0, 0, 0, 0])
+            x0, y0, x1, y1 = _bbox_to_tuple(bbox)
+
+            # Text block
+            if block_type_num == 0:
+                text = _extract_text_from_text_block(raw_block)
+                if not text:
+                    continue
+
+                line_texts = _extract_line_texts_from_text_block(raw_block)
+                line_count = len(line_texts)
+
+                font_sizes: List[float] = []
+                for line in raw_block.get("lines", []):
+                    for span in line.get("spans", []):
+                        size = span.get("size")
+                        if isinstance(size, (int, float)):
+                            font_sizes.append(float(size))
+                avg_font_size = sum(font_sizes) / len(font_sizes) if font_sizes else None
+
+                is_caption = _looks_like_caption(text)
+                is_table_text = _looks_like_table_text(text)
+
+                if TABLE_HINT_RE.search(text) or is_table_text:
+                    has_tables = True
+                if DIAGRAM_HINT_RE.search(text):
+                    has_diagrams = True
+                if re.search(r"\b(equation|formula)\b", text, re.IGNORECASE):
+                    has_equations = True
+
+                block_kind = "text"
+                if is_caption:
+                    block_kind = "caption_candidate"
+                elif is_table_text:
+                    block_kind = "table_candidate"
+
+                blk = Block(
+                    page_num=page_num,
+                    text=text,
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
+                    block_no=block_no,
+                    block_type=block_kind,
+                    reading_order=global_reading_order,
+                    metadata={
+                        "raw_block_type": block_type_num,
+                        "line_count": line_count,
+                        "avg_font_size": avg_font_size,
+                    },
+                )
+
+                global_reading_order += 1
+                blocks.append(blk)
+                page_text_blocks.append(blk)
+                all_page_text.append(text)
+
+                if is_caption:
+                    page_caption_blocks.append(blk)
+                if is_table_text:
+                    page_table_blocks.append(blk)
+
+                # Create element
+                is_heading, heading_level = _is_likely_heading(
+                    text=text,
+                    page_width=page.rect.width,
+                    x0=x0,
+                    x1=x1,
+                    line_count=line_count,
+                    avg_font_size=avg_font_size,
+                    page_text_block_index=page_text_block_index,
+                )
+                page_text_block_index += 1
+
+                element_type = _classify_text_element_type(text, is_heading=is_heading)
+                is_instructional, is_assessment = _guess_instructional_flags(element_type, text)
+
+                title = _normalize_space(text) if element_type in {"heading", "subheading"} else None
+                normalized_text = _normalize_space(text)
+
+                parent_element_index: Optional[int] = None
+                hierarchy_path: Optional[str] = None
+
+                if is_heading:
+                    level = heading_level or 1
+
+                    while current_heading_stack and current_heading_stack[-1][0] >= level:
+                        current_heading_stack.pop()
+
+                    parent_element_index = current_heading_stack[-1][2] if current_heading_stack else None
+                    if current_heading_stack:
+                        parent_titles = [item[1] for item in current_heading_stack]
+                        hierarchy_path = " > ".join(parent_titles + [title or normalized_text])
+                    else:
+                        hierarchy_path = title or normalized_text
+                else:
+                    if current_heading_stack:
+                        parent_element_index = current_heading_stack[-1][2]
+                        hierarchy_path = " > ".join([item[1] for item in current_heading_stack])
+
+                element = ElementRecord(
+                    element_index=global_element_index,
+                    page_number=page_num,
+                    element_type=element_type,
+                    text=text,
+                    title=title,
+                    normalized_text=normalized_text,
+                    hierarchy_path=hierarchy_path,
+                    heading_level=heading_level,
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
+                    reading_order=blk.reading_order,
+                    parent_element_index=parent_element_index,
+                    is_structural=element_type in {"heading", "subheading", "caption", "table", "figure", "equation"},
+                    is_instructional=is_instructional,
+                    is_assessment_content=is_assessment,
+                    status="detected",
+                    metadata={
+                        "source_block_no": block_no,
+                        "source_block_type": block_kind,
+                        "avg_font_size": avg_font_size,
+                        "line_count": line_count,
+                    },
+                )
+                elements.append(element)
+
+                if is_heading:
+                    current_heading_stack.append((heading_level or 1, title or normalized_text, global_element_index))
+
+                # If it looks like a text table, create a table record
+                if is_table_text:
+                    nearest_caption = _nearest_caption_for_visual(
+                        visual_bbox=(x0, y0, x1, y1),
+                        caption_blocks=page_caption_blocks,
+                        page_height=page.rect.height,
+                    )
+                    table = _build_table_from_text_block(
+                        page_num=page_num,
+                        table_index=table_index,
+                        block=blk,
+                        caption_block=nearest_caption if nearest_caption and _looks_like_table_caption(nearest_caption.text) else None,
+                        source_element_index=global_element_index,
+                    )
+                    if table:
+                        tables.append(table)
+                        table_index += 1
+
+                global_element_index += 1
+
+            # Image block
+            elif block_type_num == 1:
+                has_images = True
+
+                visual_bbox = (x0, y0, x1, y1)
+
+                caption_block = _nearest_caption_for_visual(
+                    visual_bbox=visual_bbox,
+                    caption_blocks=page_caption_blocks,
+                    page_height=page.rect.height,
+                )
+                caption_text = caption_block.text if caption_block else None
+
+                surrounding_text = _nearest_surrounding_text(
+                    visual_bbox=visual_bbox,
+                    text_blocks=page_text_blocks,
+                    max_blocks=3,
+                )
+
+                visual_type = _guess_visual_type(
+                    caption_text=caption_text,
+                    surrounding_text=surrounding_text,
+                )
+
+                if visual_type == "table_image":
+                    has_tables = True
+                if visual_type in ("diagram", "chart", "map"):
+                    has_diagrams = True
+                if visual_type == "equation_image":
+                    has_equations = True
+
+                visual_storage_path: Optional[str] = None
+                if render_visuals and render_visual_dir:
+                    visual_storage_path = os.path.join(
+                        render_visual_dir,
+                        f"page_{page_num:04d}_visual_{visual_index:03d}.png",
+                    )
+                    try:
+                        _render_clip(page, visual_bbox, visual_storage_path, dpi=dpi)
+                    except Exception:
+                        visual_storage_path = None
+
+                page_visuals.append(
+                    Visual(
+                        page_num=page_num,
+                        visual_index=visual_index,
+                        visual_type=visual_type,
+                        x0=x0,
+                        y0=y0,
+                        x1=x1,
+                        y1=y1,
+                        caption_text=caption_text,
+                        title=caption_text,
+                        alt_text=None,
+                        surrounding_text=surrounding_text or None,
+                        storage_path=visual_storage_path,
+                        metadata={
+                            "raw_block_type": block_type_num,
+                            "bbox": {
+                                "x0": x0,
+                                "y0": y0,
+                                "x1": x1,
+                                "y1": y1,
+                            },
+                            "pedagogical_role": (
+                                "reference" if visual_type == "table_image"
+                                else "core_explanation" if visual_type in {"diagram", "chart", "map"}
+                                else None
+                            ),
+                            "importance_level": (
+                                "high" if visual_type in {"diagram", "chart", "map", "table_image"}
+                                else "medium"
+                            ),
+                            "contains_labels": visual_type in {"diagram", "chart", "map"},
+                            "contains_text_in_image": visual_type in {"table_image", "equation_image"},
+                            "is_decorative": False,
+                            "status": "detected",
+                        },
+                    )
+                )
+
+                # Create figure element
+                figure_parent = current_heading_stack[-1][2] if current_heading_stack else None
+                figure_hierarchy = " > ".join([item[1] for item in current_heading_stack]) if current_heading_stack else None
+
+                elements.append(
+                    ElementRecord(
+                        element_index=global_element_index,
+                        page_number=page_num,
+                        element_type="figure" if visual_type != "equation_image" else "equation",
+                        text=caption_text or surrounding_text or f"{visual_type} on page {page_num}",
+                        title=caption_text or f"{visual_type.title()} on page {page_num}",
+                        normalized_text=_normalize_space(caption_text or surrounding_text or ""),
+                        hierarchy_path=figure_hierarchy,
+                        heading_level=None,
+                        x0=x0,
+                        y0=y0,
+                        x1=x1,
+                        y1=y1,
+                        reading_order=global_reading_order,
+                        parent_element_index=figure_parent,
+                        is_structural=True,
+                        is_instructional=True,
+                        is_assessment_content=False,
+                        status="detected",
+                        metadata={
+                            "visual_index": visual_index,
+                            "visual_type": visual_type,
+                        },
+                    )
+                )
+                global_element_index += 1
+                global_reading_order += 1
+
+                visual_index += 1
+
+            else:
+                continue
+
+        pages.append(
+            PageRecord(
+                page_num=page_num,
+                width=page_width,
+                height=page_height,
+                rotation=page_rotation,
+                text_content=_normalize_text("\n\n".join(all_page_text)),
+                has_images=has_images,
+                has_tables=has_tables,
+                has_diagrams=has_diagrams,
+                render_path=page_render_path,
+                metadata={
+                    "has_equations": has_equations,
+                    "text_block_count": len(page_text_blocks),
+                    "visual_count": len(page_visuals),
+                    "table_count_detected": len([t for t in tables if t.page_start == page_num]),
+                },
+            )
+        )
+
+        visuals.extend(page_visuals)
+
+    doc.close()
+
+    return DocumentExtraction(
+        pages=pages,
+        blocks=blocks,
+        visuals=visuals,
+        elements=elements,
+        tables=tables,
+    )
+
+
+# -----------------------------
+# Backward-compatible helper
+# -----------------------------
+
+def extract_blocks(pdf_path: str) -> List[Block]:
+    """
+    Backward-compatible wrapper for existing callers.
+    Returns enriched Block objects.
+    """
+    result = extract_document(pdf_path=pdf_path)
+    return result.blocks
+==================== ai-ingestion/worker/ingest_docx.py ====================
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import traceback
+from pathlib import Path
+from typing import Dict, Any
+
+from worker.config import Settings
+from worker.db import get_conn, update_doc_status
+from worker.ingest_pdf import ensure_dir, ingest_local_pdf, safe_remove, safe_rmtree
+from worker.storage import download_source_file, upload_file
+
+
+def _converted_preview_object_key(doc_id: int, ext: str = ".pdf") -> str:
+    return f"ai-previews/doc_{doc_id}/source_preview/preview{ext}"
+
+
+def _update_doc_conversion_fields(
+    settings: Settings,
+    *,
+    doc_id: int,
+    conversion_status: str,
+    conversion_message: str | None = None,
+    preview_storage_disk: str | None = None,
+    preview_bucket: str | None = None,
+    preview_storage_path: str | None = None,
+    converted: bool = False,
+) -> None:
+    with get_conn(settings.database_url) as conn:
+        conn.execute("BEGIN")
+        conn.execute(
+            """
+            UPDATE ai.source_documents
+            SET
+                conversion_status = %s,
+                conversion_message = %s,
+                derived_preview_storage_disk = COALESCE(%s, derived_preview_storage_disk),
+                derived_preview_bucket = COALESCE(%s, derived_preview_bucket),
+                derived_preview_storage_path = COALESCE(%s, derived_preview_storage_path),
+                converted_at = CASE WHEN %s THEN NOW() ELSE converted_at END,
+                updated_at = NOW()
+            WHERE id = %s
+            """,
+            (
+                conversion_status,
+                conversion_message,
+                preview_storage_disk,
+                preview_bucket,
+                preview_storage_path,
+                converted,
+                doc_id,
+            ),
+        )
+        conn.commit()
+
+
+def _convert_with_libreoffice(
+    *,
+    input_path: str,
+    output_dir: str,
+    timeout_seconds: int,
+) -> str:
+    ensure_dir(output_dir)
+
+    cmd = [
+        "libreoffice",
+        "--headless",
+        "--convert-to",
+        "pdf",
+        "--outdir",
+        output_dir,
+        input_path,
+    ]
+
+    proc = subprocess.run(
+        cmd,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+    )
+
+    if proc.returncode != 0:
+        raise RuntimeError(
+            "LibreOffice conversion failed: "
+            f"returncode={proc.returncode} stdout={proc.stdout} stderr={proc.stderr}"
+        )
+
+    stem = Path(input_path).stem
+    output_pdf = os.path.join(output_dir, f"{stem}.pdf")
+
+    if not os.path.exists(output_pdf):
+        raise FileNotFoundError(f"Converted preview not found: {output_pdf}")
+
+    return output_pdf
+
+
+def _convert_to_pdf(settings: Settings, *, input_path: str, output_dir: str) -> str:
+    converter = (settings.docx_converter or "libreoffice").strip().lower()
+
+    if converter == "libreoffice":
+        return _convert_with_libreoffice(
+            input_path=input_path,
+            output_dir=output_dir,
+            timeout_seconds=settings.docx_timeout_seconds,
+        )
+
+    raise ValueError(f"Unsupported DOCX converter: {settings.docx_converter}")
+
+
+def ingest_one(settings: Settings, job: Dict[str, Any]) -> None:
+    doc_id = int(job["doc_id"])
+    bucket = job.get("bucket") or settings.s3_bucket
+    key = job["storage_path"]
+    doc_type = job.get("doc_type", "other")
+    meta = job.get("metadata", {}) or {}
+
+    input_format = str(job.get("input_format") or "docx").strip().lower()
+    if input_format not in {"doc", "docx"}:
+        raise ValueError(f"ingest_docx.py received unsupported input_format={input_format}")
+
+    ensure_dir(settings.tmp_dir)
+
+    ext = ".docx" if input_format == "docx" else ".doc"
+    local_doc = os.path.join(settings.tmp_dir, f"doc_{doc_id}{ext}")
+    conversion_dir = os.path.join(settings.tmp_dir, f"doc_{doc_id}_converted")
+
+    with get_conn(settings.database_url) as conn:
+        conn.execute("BEGIN")
+        update_doc_status(conn, doc_id, "processing", f"Downloading {input_format.upper()} from storage")
+        conn.commit()
+
+    try:
+        download_source_file(settings, bucket=bucket, key=key, out_path=local_doc)
+
+        if not settings.docx_preview_enabled:
+            raise RuntimeError("DOCX preview conversion is disabled in worker settings")
+
+        _update_doc_conversion_fields(
+            settings,
+            doc_id=doc_id,
+            conversion_status="processing",
+            conversion_message=f"Converting {input_format.upper()} to PDF preview",
+        )
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+            update_doc_status(conn, doc_id, "processing", f"Converting {input_format.upper()} to PDF preview")
+            conn.commit()
+
+        local_pdf = _convert_to_pdf(
+            settings,
+            input_path=local_doc,
+            output_dir=conversion_dir,
+        )
+
+        preview_key = _converted_preview_object_key(doc_id, ".pdf")
+        upload_file(
+            settings,
+            bucket=bucket,
+            key=preview_key,
+            local_path=local_pdf,
+            content_type="application/pdf",
+        )
+
+        _update_doc_conversion_fields(
+            settings,
+            doc_id=doc_id,
+            conversion_status="done",
+            conversion_message=f"{input_format.upper()} converted successfully",
+            preview_storage_disk="s3",
+            preview_bucket=bucket,
+            preview_storage_path=preview_key,
+            converted=True,
+        )
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+            update_doc_status(
+                conn,
+                doc_id,
+                "processing",
+                f"{input_format.upper()} converted successfully. Starting PDF extraction pipeline",
+            )
+            conn.commit()
+
+        ingest_local_pdf(
+            settings,
+            doc_id=doc_id,
+            bucket=bucket,
+            pdf_path=local_pdf,
+            doc_type=doc_type,
+            meta={
+                **meta,
+                "source_input_format": input_format,
+                "derived_preview_storage_path": preview_key,
+            },
+        )
+
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        tb = traceback.format_exc()
+
+        try:
+            _update_doc_conversion_fields(
+                settings,
+                doc_id=doc_id,
+                conversion_status="failed",
+                conversion_message=err,
+            )
+        except Exception:
+            pass
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+            update_doc_status(conn, doc_id, "failed", err)
+            conn.commit()
+
+        print("[ai_ingestion_worker] FAILED:", err)
+        print(tb)
+
+    finally:
+        safe_remove(local_doc)
+        safe_rmtree(conversion_dir)
+==================== ai-ingestion/worker/ingest_pdf.py ====================
+from __future__ import annotations
+
+import os
+import shutil
+import traceback
+from typing import Dict, Any, List, Tuple
+
+from worker.config import Settings
+from worker.storage import download_source_file, upload_file
+from worker.extract import extract_document
+from worker.chunk import chunk_blocks
+from worker.db import (
+    get_conn,
+    update_doc_status,
+    update_document_processing_fields,
+    delete_existing_visual_links,
+    delete_existing_table_links,
+    delete_existing_table_cells,
+    delete_existing_tables,
+    delete_existing_elements,
+    delete_existing_visuals,
+    delete_existing_chunks,
+    delete_existing_pages,
+    insert_pages,
+    insert_elements,
+    insert_visuals,
+    insert_tables,
+    insert_table_cells,
+    insert_chunks,
+    link_chunks_to_visuals,
+    link_chunks_to_tables,
+    fetch_chunk_texts_for_embedding,
+    deactivate_existing_embeddings,
+    insert_embeddings,
+    mark_chunks_reembedded,
+)
+from worker.embed import embed_texts
+
+
+def to_vector_literal(vec: List[float]) -> str:
+    return "[" + ",".join(str(float(x)) for x in vec) + "]"
+
+
+def ensure_dir(path: str) -> None:
+    os.makedirs(path, exist_ok=True)
+
+
+def safe_rmtree(path: str) -> None:
+    if os.path.exists(path):
+        try:
+            shutil.rmtree(path)
+        except Exception:
+            pass
+
+
+def safe_remove(path: str) -> None:
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+
+
+def chunk_rows_to_embedding_payload(
+    chunk_rows: List[Tuple[int, str]],
+    model: str,
+    dims: int,
+    vectors: List[List[float]],
+) -> List[Tuple[int, str, int, str]]:
+    rows_to_insert: List[Tuple[int, str, int, str]] = []
+    for (chunk_id, _txt), vec in zip(chunk_rows, vectors):
+        rows_to_insert.append((chunk_id, model, dims, to_vector_literal(vec)))
+    return rows_to_insert
+
+
+def _has_structured_tables(extraction) -> bool:
+    return bool(getattr(extraction, "tables", None))
+
+
+def _has_equations(extraction) -> bool:
+    for page in getattr(extraction, "pages", []) or []:
+        metadata = getattr(page, "metadata", {}) or {}
+        if metadata.get("has_equations"):
+            return True
+    for visual in getattr(extraction, "visuals", []) or []:
+        if getattr(visual, "visual_type", None) == "equation_image":
+            return True
+    for element in getattr(extraction, "elements", []) or []:
+        if getattr(element, "element_type", None) == "equation":
+            return True
+    return False
+
+
+def _page_preview_object_key(doc_id: int, page_num: int, local_path: str) -> str:
+    ext = os.path.splitext(local_path)[1].lower() or ".png"
+    return f"ai-previews/doc_{doc_id}/pages/page_{page_num:04d}{ext}"
+
+
+def _visual_preview_object_key(doc_id: int, page_num: int, visual_index: int, local_path: str) -> str:
+    ext = os.path.splitext(local_path)[1].lower() or ".png"
+    return f"ai-previews/doc_{doc_id}/visuals/page_{page_num:04d}_visual_{visual_index:03d}{ext}"
+
+
+def _upload_rendered_previews(
+    settings: Settings,
+    *,
+    doc_id: int,
+    bucket: str,
+    extraction,
+) -> Tuple[int, int]:
+    """
+    Upload rendered page and visual preview images to S3/MinIO, then replace local temp
+    paths on extraction objects with object keys that the Laravel app can later resolve.
+    """
+    uploaded_pages = 0
+    uploaded_visuals = 0
+
+    for page in getattr(extraction, "pages", []) or []:
+        render_path = getattr(page, "render_path", None)
+        if not render_path or not os.path.exists(render_path):
+            continue
+
+        object_key = _page_preview_object_key(doc_id, page.page_num, render_path)
+        upload_file(
+            settings,
+            bucket=bucket,
+            key=object_key,
+            local_path=render_path,
+            content_type="image/png",
+        )
+        page.render_path = object_key
+        uploaded_pages += 1
+
+    for visual in getattr(extraction, "visuals", []) or []:
+        storage_path = getattr(visual, "storage_path", None)
+        if not storage_path or not os.path.exists(storage_path):
+            continue
+
+        object_key = _visual_preview_object_key(
+            doc_id=doc_id,
+            page_num=visual.page_num,
+            visual_index=visual.visual_index,
+            local_path=storage_path,
+        )
+        upload_file(
+            settings,
+            bucket=bucket,
+            key=object_key,
+            local_path=storage_path,
+            content_type="image/png",
+        )
+        visual.storage_path = object_key
+        uploaded_visuals += 1
+
+    return uploaded_pages, uploaded_visuals
+
+
+def ingest_local_pdf(
+    settings: Settings,
+    *,
+    doc_id: int,
+    bucket: str,
+    pdf_path: str,
+    doc_type: str = "other",
+    meta: Dict[str, Any] | None = None,
+) -> None:
+    meta = meta or {}
+
+    ensure_dir(settings.tmp_dir)
+
+    render_page_dir = os.path.join(settings.tmp_dir, f"doc_{doc_id}_pages")
+    render_visual_dir = os.path.join(settings.tmp_dir, f"doc_{doc_id}_visuals")
+
+    ensure_dir(render_page_dir)
+    ensure_dir(render_visual_dir)
+
+    try:
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+            update_doc_status(
+                conn,
+                doc_id,
+                "processing",
+                "Extracting pages, blocks, visuals, elements, and tables",
+            )
+            conn.commit()
+
+        extraction = extract_document(
+            pdf_path=pdf_path,
+            render_page_dir=render_page_dir,
+            render_visual_dir=render_visual_dir,
+            render_pages=settings.render_pages,
+            render_visuals=settings.render_visuals,
+            dpi=settings.render_dpi,
+        )
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+            update_doc_status(
+                conn,
+                doc_id,
+                "processing",
+                "Uploading rendered page and visual previews",
+            )
+            conn.commit()
+
+        uploaded_page_previews, uploaded_visual_previews = _upload_rendered_previews(
+            settings=settings,
+            doc_id=doc_id,
+            bucket=bucket,
+            extraction=extraction,
+        )
+
+        has_multimodal_content = any(
+            p.has_images or p.has_tables or p.has_diagrams
+            for p in extraction.pages
+        )
+        has_tables_structured = _has_structured_tables(extraction)
+        has_equations = _has_equations(extraction)
+
+        base_chunk_meta = {
+            "doc_type": doc_type,
+            **meta,
+        }
+
+        chunks = chunk_blocks(
+            blocks=extraction.blocks,
+            pages=extraction.pages,
+            visuals=extraction.visuals,
+            elements=getattr(extraction, "elements", []),
+            tables=getattr(extraction, "tables", []),
+            base_meta=base_chunk_meta,
+            max_chars=settings.chunk_max_chars,
+            overlap_chars=settings.chunk_overlap_chars,
+            include_page_summaries=settings.include_page_summaries,
+            include_visual_summaries=settings.include_visual_summaries,
+            include_table_summaries=settings.include_table_summaries,
+        )
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+
+            update_doc_status(
+                conn,
+                doc_id,
+                "processing",
+                (
+                    "Saving extraction results: "
+                    f"pages={len(extraction.pages)}, "
+                    f"page_previews={uploaded_page_previews}, "
+                    f"elements={len(getattr(extraction, 'elements', []) or [])}, "
+                    f"visuals={len(extraction.visuals)}, "
+                    f"visual_previews={uploaded_visual_previews}, "
+                    f"tables={len(getattr(extraction, 'tables', []) or [])}, "
+                    f"chunks={len(chunks)}"
+                ),
+            )
+
+            delete_existing_visual_links(conn, doc_id)
+            delete_existing_table_links(conn, doc_id)
+            delete_existing_table_cells(conn, doc_id)
+            delete_existing_tables(conn, doc_id)
+            delete_existing_elements(conn, doc_id)
+            delete_existing_visuals(conn, doc_id)
+            delete_existing_chunks(conn, doc_id)
+            delete_existing_pages(conn, doc_id)
+
+            page_id_map = insert_pages(
+                conn=conn,
+                doc_id=doc_id,
+                pages=extraction.pages,
+            )
+
+            element_id_map = insert_elements(
+                conn=conn,
+                doc_id=doc_id,
+                elements=getattr(extraction, "elements", []) or [],
+                page_id_map=page_id_map,
+            )
+
+            visual_id_map = insert_visuals(
+                conn=conn,
+                doc_id=doc_id,
+                visuals=extraction.visuals,
+                page_id_map=page_id_map,
+            )
+
+            table_id_map = insert_tables(
+                conn=conn,
+                doc_id=doc_id,
+                tables=getattr(extraction, "tables", []) or [],
+                page_id_map=page_id_map,
+                element_id_map=element_id_map,
+            )
+
+            inserted_cells = insert_table_cells(
+                conn=conn,
+                tables=getattr(extraction, "tables", []) or [],
+                table_id_map=table_id_map,
+            )
+
+            inserted_chunks = insert_chunks(
+                conn=conn,
+                doc_id=doc_id,
+                chunks=chunks,
+                page_id_map=page_id_map,
+                element_id_map=element_id_map,
+            )
+
+            link_visual_count = link_chunks_to_visuals(
+                conn=conn,
+                doc_id=doc_id,
+                visual_id_map=visual_id_map,
+            )
+
+            link_table_count = link_chunks_to_tables(
+                conn=conn,
+                doc_id=doc_id,
+                table_id_map=table_id_map,
+            )
+
+            update_document_processing_fields(
+                conn=conn,
+                doc_id=doc_id,
+                page_count=len(extraction.pages),
+                has_multimodal_content=has_multimodal_content,
+                extraction_version=settings.extraction_version,
+                chunking_version=settings.chunking_version,
+                review_status="unreviewed",
+                layout_version=settings.layout_version,
+                table_extraction_version=settings.table_extraction_version,
+                vision_version=settings.vision_version,
+                has_tables_structured=has_tables_structured,
+                has_equations=has_equations,
+                retrieval_readiness="draft",
+                extracted=True,
+                chunked=True,
+                layout_processed=True,
+                tables_processed=True,
+                vision_processed=True,
+            )
+
+            conn.commit()
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+            update_doc_status(
+                conn,
+                doc_id,
+                "processing",
+                f"Embedding approved chunks ({settings.embedding_model})",
+            )
+            conn.commit()
+
+        with get_conn(settings.database_url) as conn:
+            chunk_rows = fetch_chunk_texts_for_embedding(conn, doc_id)
+            texts = [txt for _, txt in chunk_rows]
+
+        vectors: List[List[float]] = []
+        if texts:
+            batch_size = 32
+            for i in range(0, len(texts), batch_size):
+                batch = texts[i:i + batch_size]
+                vectors.extend(
+                    embed_texts(
+                        settings.embedding_provider,
+                        settings.openai_api_key,
+                        settings.embedding_model,
+                        batch,
+                    )
+                )
+
+        rows_to_insert = chunk_rows_to_embedding_payload(
+            chunk_rows=chunk_rows,
+            model=settings.embedding_model,
+            dims=settings.embedding_dims,
+            vectors=vectors,
+        )
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+
+            if rows_to_insert:
+                chunk_ids = [r[0] for r in rows_to_insert]
+                deactivate_existing_embeddings(
+                    conn,
+                    chunk_ids,
+                    settings.embedding_model,
+                )
+                insert_embeddings(conn, rows_to_insert)
+                mark_chunks_reembedded(conn, chunk_ids)
+
+            update_document_processing_fields(
+                conn=conn,
+                doc_id=doc_id,
+                embedded=True,
+            )
+
+            update_doc_status(
+                conn,
+                doc_id,
+                "done",
+                (
+                    f"Extraction complete. "
+                    f"pages={len(extraction.pages)}, "
+                    f"page_previews={uploaded_page_previews}, "
+                    f"elements={len(getattr(extraction, 'elements', []) or [])}, "
+                    f"visuals={len(extraction.visuals)}, "
+                    f"visual_previews={uploaded_visual_previews}, "
+                    f"tables={len(getattr(extraction, 'tables', []) or [])}, "
+                    f"table_cells={inserted_cells}, "
+                    f"chunks={inserted_chunks}, "
+                    f"chunk_visual_links={link_visual_count}, "
+                    f"chunk_table_links={link_table_count}, "
+                    f"embedded={len(rows_to_insert)}"
+                ),
+            )
+            conn.commit()
+
+        print(
+            "[ai_ingestion_worker] DONE "
+            f"doc_id={doc_id} "
+            f"pages={len(extraction.pages)} "
+            f"page_previews={uploaded_page_previews} "
+            f"elements={len(getattr(extraction, 'elements', []) or [])} "
+            f"visuals={len(extraction.visuals)} "
+            f"visual_previews={uploaded_visual_previews} "
+            f"tables={len(getattr(extraction, 'tables', []) or [])} "
+            f"chunks={inserted_chunks} "
+            f"chunk_visual_links={link_visual_count} "
+            f"chunk_table_links={link_table_count} "
+            f"embeddings={len(rows_to_insert)}"
+        )
+
+    except Exception:
+        raise
+
+    finally:
+        safe_rmtree(render_page_dir)
+        safe_rmtree(render_visual_dir)
+
+
+def ingest_one(settings: Settings, job: Dict[str, Any]) -> None:
+    doc_id = int(job["doc_id"])
+    bucket = job.get("bucket") or settings.s3_bucket
+    key = job["storage_path"]
+    doc_type = job.get("doc_type", "other")
+    meta = job.get("metadata", {}) or {}
+
+    ensure_dir(settings.tmp_dir)
+    local_pdf = os.path.join(settings.tmp_dir, f"doc_{doc_id}.pdf")
+
+    with get_conn(settings.database_url) as conn:
+        conn.execute("BEGIN")
+        update_doc_status(conn, doc_id, "processing", "Downloading PDF from storage")
+        conn.commit()
+
+    try:
+        download_source_file(settings, bucket=bucket, key=key, out_path=local_pdf)
+
+        ingest_local_pdf(
+            settings,
+            doc_id=doc_id,
+            bucket=bucket,
+            pdf_path=local_pdf,
+            doc_type=doc_type,
+            meta=meta,
+        )
+
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        tb = traceback.format_exc()
+
+        with get_conn(settings.database_url) as conn:
+            conn.execute("BEGIN")
+            update_doc_status(conn, doc_id, "failed", err)
+            conn.commit()
+
+        print("[ai_ingestion_worker] FAILED:", err)
+        print(tb)
+
+    finally:
+        safe_remove(local_pdf)
+==================== ai-ingestion/worker/main.py ====================
+from __future__ import annotations
+
+from worker.config import get_settings
+from worker.mq import consume
+from worker.ingest_pdf import ingest_one as ingest_pdf_one
+
+
+def _resolve_input_format(payload: dict) -> str:
+    explicit = str(payload.get("input_format") or "").strip().lower()
+    if explicit in {"pdf", "doc", "docx"}:
+        return explicit
+
+    storage_path = str(payload.get("storage_path") or "").strip().lower()
+
+    if storage_path.endswith(".docx"):
+        return "docx"
+    if storage_path.endswith(".doc"):
+        return "doc"
+    return "pdf"
+
+
+def main() -> None:
+    settings = get_settings()
+
+    print("[ai_ingestion_worker] Starting worker...")
+    print(
+        "[ai_ingestion_worker] Config "
+        f"queue={settings.queue_name} "
+        f"embedding_provider={settings.embedding_provider} "
+        f"embedding_model={settings.embedding_model} "
+        f"extraction_version={settings.extraction_version} "
+        f"layout_version={settings.layout_version} "
+        f"table_extraction_version={settings.table_extraction_version} "
+        f"vision_version={settings.vision_version} "
+        f"chunking_version={settings.chunking_version} "
+        f"docx_preview_enabled={settings.docx_preview_enabled} "
+        f"docx_converter={settings.docx_converter}"
+    )
+
+    def handler(payload: dict) -> None:
+        if not isinstance(payload, dict):
+            raise ValueError("Job payload must be a dictionary")
+
+        if "doc_id" not in payload:
+            raise ValueError("Job payload is missing required field: doc_id")
+
+        if "storage_path" not in payload:
+            raise ValueError("Job payload is missing required field: storage_path")
+
+        input_format = _resolve_input_format(payload)
+
+        print(
+            "[ai_ingestion_worker] Job received "
+            f"doc_id={payload.get('doc_id')} "
+            f"doc_type={payload.get('doc_type')} "
+            f"input_format={input_format} "
+            f"storage_path={payload.get('storage_path')}"
+        )
+
+        if input_format == "pdf":
+            ingest_pdf_one(settings, payload)
+            return
+
+        if input_format in {"doc", "docx"}:
+            # Lazy import so the worker can still boot before the DOC/DOCX
+            # ingestion module is added in the next step.
+            from worker.ingest_docx import ingest_one as ingest_docx_one
+
+            ingest_docx_one(settings, payload)
+            return
+
+        raise ValueError(f"Unsupported input_format: {input_format}")
+
+    consume(
+        rabbitmq_url=settings.rabbitmq_url,
+        queue=settings.queue_name,
+        handler=handler,
+        requeue_on_error=settings.requeue_on_error,
+    )
+
+
+if __name__ == "__main__":
+    main()
+==================== ai-ingestion/worker/mq.py ====================
+from __future__ import annotations
+
+import json
+import time
+from typing import Callable, Optional
+
+import pika
+from pika.adapters.blocking_connection import BlockingChannel
+from pika.exceptions import AMQPConnectionError
+
+
+def consume(
+    rabbitmq_url: str,
+    queue: str,
+    handler: Callable[[dict], None],
+    *,
+    max_connect_attempts: int = 30,
+    requeue_on_error: bool = False,
+    heartbeat: int = 600,
+    blocked_connection_timeout: int = 300,
+    prefetch_count: int = 1,
+) -> None:
+    """
+    Consume jobs from RabbitMQ.
+
+    Behavior:
+    - ACK only when handler succeeds
+    - NACK on handler failure
+    - Requeue behavior is configurable
+    """
+
+    conn = None
+
+    for attempt in range(1, max_connect_attempts + 1):
+        try:
+            params = pika.URLParameters(rabbitmq_url)
+            params.heartbeat = heartbeat
+            params.blocked_connection_timeout = blocked_connection_timeout
+
+            conn = pika.BlockingConnection(params)
+            break
+
+        except AMQPConnectionError as e:
+            wait = min(2 * attempt, 20)
+            print(
+                f"[ai_ingestion_worker] RabbitMQ not ready "
+                f"(attempt {attempt}/{max_connect_attempts}). "
+                f"Retrying in {wait}s... error={type(e).__name__}: {e}"
+            )
+            time.sleep(wait)
+
+    if conn is None:
+        raise RuntimeError("Could not connect to RabbitMQ after multiple retries")
+
+    ch: BlockingChannel = conn.channel()
+    ch.queue_declare(queue=queue, durable=True)
+    ch.basic_qos(prefetch_count=prefetch_count)
+
+    def callback(ch, method, properties, body: bytes) -> None:
+        payload: Optional[dict] = None
+
+        try:
+            decoded = body.decode("utf-8")
+            payload = json.loads(decoded)
+
+            if not isinstance(payload, dict):
+                raise ValueError("Message payload must decode to a JSON object")
+
+            handler(payload)
+
+        except json.JSONDecodeError as e:
+            print(f"[ai_ingestion_worker] Invalid JSON message. Dropping. error={e}")
+            ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+            return
+
+        except Exception as e:
+            print(f"[ai_ingestion_worker] Job failed. error={type(e).__name__}: {e}")
+            if payload is not None:
+                print(f"[ai_ingestion_worker] Failed payload: {payload}")
+
+            ch.basic_nack(
+                delivery_tag=method.delivery_tag,
+                requeue=requeue_on_error,
+            )
+            return
+
+        ch.basic_ack(delivery_tag=method.delivery_tag)
+
+    ch.basic_consume(queue=queue, on_message_callback=callback)
+
+    print(
+        f"[ai_ingestion_worker] Connected. "
+        f"Listening on queue={queue} "
+        f"prefetch_count={prefetch_count} "
+        f"requeue_on_error={requeue_on_error}"
+    )
+
+    try:
+        ch.start_consuming()
+    except KeyboardInterrupt:
+        print("[ai_ingestion_worker] Shutdown requested by user")
+        try:
+            if ch.is_open:
+                ch.stop_consuming()
+        except Exception:
+            pass
+    finally:
+        try:
+            if conn and conn.is_open:
+                conn.close()
+        except Exception:
+            pass
+==================== ai-ingestion/worker/storage.py ====================
+from __future__ import annotations
+
+import mimetypes
+import os
+from typing import Optional
+
+import boto3
+from botocore.config import Config
+
+from worker.config import Settings
+
+
+def s3_client(settings: Settings):
+    cfg = Config(
+        s3={"addressing_style": "path"} if settings.s3_use_path_style else {}
+    )
+
+    return boto3.client(
+        "s3",
+        endpoint_url=settings.s3_endpoint,
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key,
+        config=cfg,
+        region_name="us-east-1",
+    )
+
+
+def download_source_file(settings: Settings, bucket: str, key: str, out_path: str) -> str:
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    client = s3_client(settings)
+    client.download_file(bucket, key, out_path)
+    return out_path
+
+
+def download_pdf(settings: Settings, bucket: str, key: str, out_path: str) -> str:
+    # Backward-compatible alias for older code paths.
+    return download_source_file(settings, bucket, key, out_path)
+
+
+def _guess_content_type(path: str) -> str:
+    content_type, _ = mimetypes.guess_type(path)
+    return content_type or "application/octet-stream"
+
+
+def upload_file(
+    settings: Settings,
+    *,
+    bucket: str,
+    key: str,
+    local_path: str,
+    content_type: Optional[str] = None,
+) -> str:
+    """
+    Upload a local file to S3/MinIO and return the object key.
+    """
+    if not os.path.exists(local_path):
+        raise FileNotFoundError(f"Local file does not exist: {local_path}")
+
+    client = s3_client(settings)
+
+    extra_args = {
+        "ContentType": content_type or _guess_content_type(local_path),
+    }
+
+    client.upload_file(local_path, bucket, key, ExtraArgs=extra_args)
+    return key
+
+
+def object_exists(settings: Settings, *, bucket: str, key: str) -> bool:
+    client = s3_client(settings)
+
+    try:
+        client.head_object(Bucket=bucket, Key=key)
+        return True
+    except Exception:
+        return False

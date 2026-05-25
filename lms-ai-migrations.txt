@@ -1,0 +1,1277 @@
+==================== lms-backend/database/migrations/2026_02_16_121135_create_ai_schema.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+    }
+
+    public function down(): void
+    {
+        // Usually we don't drop schemas on rollback
+    }
+};
+
+==================== lms-backend/database/migrations/2026_02_16_121329_create_ai_source_documents.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+    
+        // Note: Laravel Schema builder doesn't natively "create table in schema" cleanly,
+        // but it does work when you include schema in the table name like 'ai.source_documents'
+        Schema::create('ai.source_documents', function (Blueprint $table) {
+            $table->id(); // BIGINT auto-increment
+
+            // Optional multi-tenant fields (keep nullable for now)
+            $table->unsignedBigInteger('tenant_id')->nullable();
+            $table->unsignedBigInteger('institution_id')->nullable();
+
+            // Document info
+            $table->string('doc_type'); // syllabus|textbook|past_paper|other
+            $table->string('title');
+            $table->string('language_code', 10)->nullable();
+            $table->integer('published_year')->nullable();
+
+            // Storage info (MinIO/S3)
+            $table->string('storage_disk')->default('s3');
+            $table->string('bucket')->nullable();
+            $table->string('storage_path'); // key/path in bucket
+            $table->string('original_file_name')->nullable();
+
+            // Processing status
+            $table->string('status')->default('pending'); // pending|queued|processing|done|failed
+            $table->text('status_message')->nullable();
+
+            // Extra metadata (country, grade, subject...)
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_documents');
+    }
+};
+
+==================== lms-backend/database/migrations/2026_02_16_121539_create_ai_source_chunks_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+        Schema::create('ai.source_chunks', function (Blueprint $table) {
+            $table->id(); // BIGINT
+
+            $table->unsignedBigInteger('source_document_id');
+
+            $table->integer('chunk_index');
+            $table->string('heading')->nullable();
+            $table->integer('page_start');
+            $table->integer('page_end');
+
+            $table->longText('text');
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['source_document_id', 'chunk_index']);
+            $table->index(['source_document_id', 'page_start', 'page_end']);
+        });
+
+        DB::statement('ALTER TABLE ai.source_chunks
+            ADD CONSTRAINT fk_ai_chunks_doc
+            FOREIGN KEY (source_document_id)
+            REFERENCES ai.source_documents(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_chunks');
+    }
+};
+
+==================== lms-backend/database/migrations/2026_02_24_151045_create_ai_chunk_embeddings_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        // pgvector extension (works with pgvector/pgvector image)
+        DB::statement('CREATE EXTENSION IF NOT EXISTS vector;');
+
+        Schema::create('ai.chunk_embeddings', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('chunk_id'); // ai.source_chunks.id
+            $table->string('model');                // e.g. text-embedding-3-small
+            $table->unsignedSmallInteger('dims');   // e.g. 1536
+            $table->boolean('is_active')->default(true);
+
+            // Use raw "vector" type column
+            // Laravel doesn't natively support this, so we add it with DB::statement below
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['chunk_id', 'is_active']);
+            $table->index(['model', 'is_active']);
+        });
+
+        // Add vector column (pgvector)
+        DB::statement('ALTER TABLE ai.chunk_embeddings ADD COLUMN embedding vector(1536);');
+
+        // FK
+        DB::statement('ALTER TABLE ai.chunk_embeddings
+            ADD CONSTRAINT fk_ai_chunk_embeddings_chunk
+            FOREIGN KEY (chunk_id)
+            REFERENCES ai.source_chunks(id)
+            ON DELETE CASCADE;
+        ');
+
+        // Helpful uniqueness: only one active embedding per (chunk_id, model)
+        DB::statement('CREATE UNIQUE INDEX IF NOT EXISTS ai_chunk_embeddings_unique_active
+            ON ai.chunk_embeddings(chunk_id, model)
+            WHERE is_active = true;
+        ');
+
+        // Vector index (IVFFLAT) - good enough for MVP.
+        // Note: requires ANALYZE for best results and works best once you have enough rows.
+        DB::statement('CREATE INDEX IF NOT EXISTS ai_chunk_embeddings_embedding_ivfflat
+            ON ai.chunk_embeddings USING ivfflat (embedding vector_l2_ops) WITH (lists = 100);
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.chunk_embeddings');
+        // keep extension; don't drop it in down (safe for other tables)
+    }
+};
+==================== lms-backend/database/migrations/2026_02_25_093234_create_artifacts_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.artifacts', function (Blueprint $table) {
+            $table->id();
+
+            // Multi-tenant hooks (keep nullable for now)
+            $table->unsignedBigInteger('tenant_id')->nullable();
+            $table->unsignedBigInteger('institution_id')->nullable();
+
+            // What this artifact is
+            $table->string('artifact_type'); // notes|lesson_plan|quiz|slides|exam|...
+            $table->string('title');
+
+            // Workflow
+            $table->string('status')->default('draft'); // draft|approved|published|archived
+            $table->unsignedBigInteger('created_by')->nullable(); // user id (later FK)
+
+            $table->json('metadata')->nullable(); // country/grade/subject/topic etc.
+
+            $table->timestampsTz();
+
+            $table->index(['artifact_type', 'status']);
+            $table->index(['tenant_id', 'institution_id']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.artifacts');
+    }
+};
+==================== lms-backend/database/migrations/2026_02_25_093248_create_artifact_versions_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.artifact_versions', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('artifact_id');
+
+            // Which model generated this version
+            $table->string('model_provider')->nullable(); // openai|local|deepseek
+            $table->string('model_name')->nullable();     // gpt-... / llama / etc
+
+            // Inputs/outputs (store full request + response)
+            $table->json('prompt_payload')->nullable();  // retrieval params, instructions, etc
+            $table->longText('output_text')->nullable(); // markdown text (MVP)
+            $table->json('output_payload')->nullable();  // structured JSON later
+
+            $table->string('status')->default('draft');  // draft|approved|published
+            $table->unsignedBigInteger('created_by')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['artifact_id', 'created_at']);
+            $table->index(['model_provider', 'model_name']);
+
+        });
+
+        DB::statement('ALTER TABLE ai.artifact_versions
+            ADD CONSTRAINT fk_ai_artifact_versions_artifact
+            FOREIGN KEY (artifact_id)
+            REFERENCES ai.artifacts(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.artifact_versions');
+    }
+};
+==================== lms-backend/database/migrations/2026_02_25_093300_create_artifact_citations_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.artifact_citations', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('artifact_version_id');
+            $table->unsignedBigInteger('chunk_id'); // ai.source_chunks.id
+
+            $table->integer('page_start')->nullable();
+            $table->integer('page_end')->nullable();
+
+            // Optional: store a short snippet/quote that was used
+            $table->text('snippet')->nullable();
+
+            $table->json('metadata')->nullable(); // heading, chunk_type, scores, etc
+
+            $table->timestampsTz();
+
+            $table->index(['artifact_version_id']);
+            $table->index(['chunk_id']);
+        });
+
+        DB::statement('ALTER TABLE ai.artifact_citations
+            ADD CONSTRAINT fk_ai_artifact_citations_version
+            FOREIGN KEY (artifact_version_id)
+            REFERENCES ai.artifact_versions(id)
+            ON DELETE CASCADE;
+        ');
+
+        DB::statement('ALTER TABLE ai.artifact_citations
+            ADD CONSTRAINT fk_ai_artifact_citations_chunk
+            FOREIGN KEY (chunk_id)
+            REFERENCES ai.source_chunks(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.artifact_citations');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_04_081416_create_ai_content_sets_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.content_sets', function (Blueprint $table) {
+            $table->id();
+
+            // Multi-tenant hooks (nullable for now)
+            $table->unsignedBigInteger('tenant_id')->nullable();
+            $table->unsignedBigInteger('institution_id')->nullable();
+
+            // Human label
+            $table->string('title'); // e.g. "ET Grade 8 Social Studies (Syllabus + Textbook)"
+
+            // Workflow (optional now, useful later)
+            $table->string('status')->default('active'); // active|archived
+            $table->unsignedBigInteger('created_by')->nullable();
+
+            // Metadata: grade/subject/country, policy rules, etc.
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['tenant_id', 'institution_id']);
+            $table->index(['status']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.content_sets');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_04_081433_create_ai_content_set_documents_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.content_set_documents', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('content_set_id');
+            $table->unsignedBigInteger('source_document_id');
+
+            // optional ordering / role flags
+            $table->integer('sort_order')->default(0);
+            $table->string('role')->nullable(); // e.g. "syllabus", "textbook", "past_paper" (optional)
+
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['content_set_id']);
+            $table->index(['source_document_id']);
+            $table->unique(['content_set_id', 'source_document_id'], 'ai_content_set_docs_unique');
+        });
+
+        // FK -> ai.content_sets
+        DB::statement('ALTER TABLE ai.content_set_documents
+            ADD CONSTRAINT fk_ai_content_set_documents_set
+            FOREIGN KEY (content_set_id)
+            REFERENCES ai.content_sets(id)
+            ON DELETE CASCADE;
+        ');
+
+        // FK -> ai.source_documents
+        DB::statement('ALTER TABLE ai.content_set_documents
+            ADD CONSTRAINT fk_ai_content_set_documents_doc
+            FOREIGN KEY (source_document_id)
+            REFERENCES ai.source_documents(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.content_set_documents');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_04_081446_add_ref_key_to_ai_artifact_citations_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::table('ai.artifact_citations', function (Blueprint $table) {
+            // Used to associate a citation to a sub-part of the artifact output
+            // examples: "notes:intro", "q_12", "section_a:q_3"
+            $table->string('ref_key', 120)->nullable()->after('chunk_id');
+        });
+
+        DB::statement('CREATE INDEX IF NOT EXISTS ai_artifact_citations_ref_key_idx
+            ON ai.artifact_citations(ref_key);
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::table('ai.artifact_citations', function (Blueprint $table) {
+            $table->dropColumn('ref_key');
+        });
+    }
+};
+==================== lms-backend/database/migrations/2026_03_18_100304_create_ai_source_pages_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.source_pages', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('source_document_id');
+            $table->integer('page_number'); // 1-based page number
+
+            $table->integer('width')->nullable();
+            $table->integer('height')->nullable();
+            $table->integer('rotation')->default(0);
+
+            // Extracted / normalized page text if needed
+            $table->longText('text_content')->nullable();
+
+            // Quick flags
+            $table->boolean('has_images')->default(false);
+            $table->boolean('has_tables')->default(false);
+            $table->boolean('has_diagrams')->default(false);
+
+            // Optional rendered page image
+            $table->string('render_storage_disk')->nullable();
+            $table->string('render_bucket')->nullable();
+            $table->string('render_path')->nullable();
+
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->unique(['source_document_id', 'page_number'], 'ai_source_pages_doc_page_unique');
+            $table->index(['source_document_id']);
+            $table->index(['source_document_id', 'page_number']);
+        });
+
+        DB::statement('ALTER TABLE ai.source_pages
+            ADD CONSTRAINT fk_ai_source_pages_doc
+            FOREIGN KEY (source_document_id)
+            REFERENCES ai.source_documents(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_pages');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_18_100329_create_ai_source_visuals_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.source_visuals', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('source_document_id');
+            $table->unsignedBigInteger('source_page_id')->nullable();
+
+            $table->integer('visual_index')->default(0);
+
+            // figure|diagram|chart|table_image|photo|map|equation_image|other
+            $table->string('visual_type')->default('figure');
+
+            $table->string('title')->nullable();
+            $table->longText('caption_text')->nullable();
+            $table->longText('alt_text')->nullable();         // generated summary / vision summary
+            $table->longText('surrounding_text')->nullable(); // nearby text blocks for context
+
+            $table->integer('page_start')->nullable();
+            $table->integer('page_end')->nullable();
+
+            // Bounding box on page if detected: {x0,y0,x1,y1}
+            $table->json('bbox')->nullable();
+
+            // Stored visual crop / extracted image
+            $table->string('storage_disk')->nullable();
+            $table->string('bucket')->nullable();
+            $table->string('storage_path')->nullable();
+
+            $table->boolean('is_active')->default(true);
+            $table->string('status')->default('detected'); // detected|reviewed|approved|inactive
+
+            $table->unsignedBigInteger('reviewed_by')->nullable();
+            $table->timestampTz('reviewed_at')->nullable();
+
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['source_document_id']);
+            $table->index(['source_page_id']);
+            $table->index(['source_document_id', 'page_start', 'page_end']);
+            $table->index(['visual_type', 'status']);
+            $table->index(['is_active']);
+        });
+
+        DB::statement('ALTER TABLE ai.source_visuals
+            ADD CONSTRAINT fk_ai_source_visuals_doc
+            FOREIGN KEY (source_document_id)
+            REFERENCES ai.source_documents(id)
+            ON DELETE CASCADE;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_visuals
+            ADD CONSTRAINT fk_ai_source_visuals_page
+            FOREIGN KEY (source_page_id)
+            REFERENCES ai.source_pages(id)
+            ON DELETE SET NULL;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_visuals');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_18_100354_create_ai_source_chunk_visuals_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.source_chunk_visuals', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('chunk_id');
+            $table->unsignedBigInteger('visual_id');
+
+            // inline_reference|primary_figure|supporting_figure|caption_for|derived_summary
+            $table->string('relation_type')->default('supporting_figure');
+            $table->integer('sort_order')->default(0);
+
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['chunk_id']);
+            $table->index(['visual_id']);
+            $table->unique(['chunk_id', 'visual_id', 'relation_type'], 'ai_source_chunk_visuals_unique');
+        });
+
+        DB::statement('ALTER TABLE ai.source_chunk_visuals
+            ADD CONSTRAINT fk_ai_source_chunk_visuals_chunk
+            FOREIGN KEY (chunk_id)
+            REFERENCES ai.source_chunks(id)
+            ON DELETE CASCADE;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_chunk_visuals
+            ADD CONSTRAINT fk_ai_source_chunk_visuals_visual
+            FOREIGN KEY (visual_id)
+            REFERENCES ai.source_visuals(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_chunk_visuals');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_18_100417_alter_ai_source_documents_add_review_and_multimodal_fields.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::table('ai.source_documents', function (Blueprint $table) {
+            $table->integer('page_count')->nullable();
+
+            $table->boolean('has_multimodal_content')->default(false);
+            $table->string('review_status')->default('unreviewed'); // unreviewed|in_review|reviewed|approved
+
+            $table->string('extraction_version')->nullable();
+            $table->string('chunking_version')->nullable();
+
+            $table->timestampTz('extracted_at')->nullable();
+            $table->timestampTz('chunked_at')->nullable();
+            $table->timestampTz('embedded_at')->nullable();
+
+            $table->unsignedBigInteger('reviewed_by')->nullable();
+            $table->timestampTz('reviewed_at')->nullable();
+
+            $table->index(['review_status']);
+            $table->index(['has_multimodal_content']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('ai.source_documents', function (Blueprint $table) {
+            $table->dropIndex(['review_status']);
+            $table->dropIndex(['has_multimodal_content']);
+
+            $table->dropColumn([
+                'page_count',
+                'has_multimodal_content',
+                'review_status',
+                'extraction_version',
+                'chunking_version',
+                'extracted_at',
+                'chunked_at',
+                'embedded_at',
+                'reviewed_by',
+                'reviewed_at',
+            ]);
+        });
+    }
+};
+==================== lms-backend/database/migrations/2026_03_18_100445_alter_ai_source_chunks_add_review_and_structure_fields.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::table('ai.source_chunks', function (Blueprint $table) {
+            $table->string('chunk_type')->default('section_body');
+            $table->string('status')->default('draft'); // draft|reviewed|approved|inactive
+
+            $table->boolean('is_manual')->default(false);
+            $table->boolean('is_active')->default(true);
+
+            $table->text('review_notes')->nullable();
+
+            $table->unsignedBigInteger('reviewed_by')->nullable();
+            $table->timestampTz('reviewed_at')->nullable();
+
+            $table->unsignedBigInteger('parent_chunk_id')->nullable();
+
+            $table->unsignedBigInteger('source_page_start_id')->nullable();
+            $table->unsignedBigInteger('source_page_end_id')->nullable();
+
+            $table->integer('token_count')->nullable();
+            $table->integer('sort_key')->default(0);
+
+            $table->index(['status']);
+            $table->index(['is_active']);
+            $table->index(['chunk_type']);
+            $table->index(['source_document_id', 'sort_key']);
+            $table->index(['parent_chunk_id']);
+        });
+
+        // Backfill existing rows
+        DB::statement("
+            UPDATE ai.source_chunks
+            SET
+                chunk_type = COALESCE(NULLIF(metadata->>'chunk_type', ''), 'section_body'),
+                status = 'approved',
+                is_manual = false,
+                is_active = true,
+                sort_key = chunk_index * 10
+        ");
+
+        DB::statement('ALTER TABLE ai.source_chunks
+            ADD CONSTRAINT fk_ai_source_chunks_parent
+            FOREIGN KEY (parent_chunk_id)
+            REFERENCES ai.source_chunks(id)
+            ON DELETE SET NULL;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_chunks
+            ADD CONSTRAINT fk_ai_source_chunks_page_start
+            FOREIGN KEY (source_page_start_id)
+            REFERENCES ai.source_pages(id)
+            ON DELETE SET NULL;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_chunks
+            ADD CONSTRAINT fk_ai_source_chunks_page_end
+            FOREIGN KEY (source_page_end_id)
+            REFERENCES ai.source_pages(id)
+            ON DELETE SET NULL;
+        ');
+    }
+
+    public function down(): void
+    {
+        DB::statement('ALTER TABLE ai.source_chunks DROP CONSTRAINT IF EXISTS fk_ai_source_chunks_parent;');
+        DB::statement('ALTER TABLE ai.source_chunks DROP CONSTRAINT IF EXISTS fk_ai_source_chunks_page_start;');
+        DB::statement('ALTER TABLE ai.source_chunks DROP CONSTRAINT IF EXISTS fk_ai_source_chunks_page_end;');
+
+        Schema::table('ai.source_chunks', function (Blueprint $table) {
+            $table->dropIndex(['status']);
+            $table->dropIndex(['is_active']);
+            $table->dropIndex(['chunk_type']);
+            $table->dropIndex(['source_document_id', 'sort_key']);
+            $table->dropIndex(['parent_chunk_id']);
+
+            $table->dropColumn([
+                'chunk_type',
+                'status',
+                'is_manual',
+                'is_active',
+                'review_notes',
+                'reviewed_by',
+                'reviewed_at',
+                'parent_chunk_id',
+                'source_page_start_id',
+                'source_page_end_id',
+                'token_count',
+                'sort_key',
+            ]);
+        });
+    }
+};
+==================== lms-backend/database/migrations/2026_03_19_102536_create_ai_source_elements_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.source_elements', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('source_document_id');
+            $table->unsignedBigInteger('source_page_id')->nullable();
+            $table->unsignedBigInteger('parent_element_id')->nullable();
+
+            $table->integer('element_index')->default(0);
+            $table->integer('page_number')->nullable();
+
+            $table->string('element_type');
+            // heading|subheading|paragraph|list|list_item|table|figure|caption|equation|activity|question|answer|note|callout|example
+
+            $table->string('hierarchy_path')->nullable();
+            $table->unsignedInteger('heading_level')->nullable();
+
+            $table->string('title')->nullable();
+            $table->longText('text')->nullable();
+            $table->longText('normalized_text')->nullable();
+
+            $table->json('bbox')->nullable();
+            $table->integer('reading_order')->default(0);
+
+            $table->boolean('is_structural')->default(false);
+            $table->boolean('is_instructional')->default(true);
+            $table->boolean('is_assessment_content')->default(false);
+
+            $table->string('status')->default('detected');
+            // detected|reviewed|approved|inactive
+
+            $table->unsignedBigInteger('reviewed_by')->nullable();
+            $table->timestampTz('reviewed_at')->nullable();
+
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['source_document_id']);
+            $table->index(['source_page_id']);
+            $table->index(['parent_element_id']);
+            $table->index(['source_document_id', 'page_number']);
+            $table->index(['source_document_id', 'element_index']);
+            $table->index(['element_type', 'status']);
+        });
+
+        DB::statement('ALTER TABLE ai.source_elements
+            ADD CONSTRAINT fk_ai_source_elements_doc
+            FOREIGN KEY (source_document_id)
+            REFERENCES ai.source_documents(id)
+            ON DELETE CASCADE;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_elements
+            ADD CONSTRAINT fk_ai_source_elements_page
+            FOREIGN KEY (source_page_id)
+            REFERENCES ai.source_pages(id)
+            ON DELETE SET NULL;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_elements
+            ADD CONSTRAINT fk_ai_source_elements_parent
+            FOREIGN KEY (parent_element_id)
+            REFERENCES ai.source_elements(id)
+            ON DELETE SET NULL;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_elements');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_19_102559_alter_ai_source_documents_for_editorial_rag_upgrade.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::table('ai.source_documents', function (Blueprint $table) {
+            $table->string('layout_version')->nullable()->after('chunking_version');
+            $table->string('table_extraction_version')->nullable()->after('layout_version');
+            $table->string('vision_version')->nullable()->after('table_extraction_version');
+
+            $table->boolean('has_tables_structured')->default(false)->after('has_multimodal_content');
+            $table->boolean('has_equations')->default(false)->after('has_tables_structured');
+
+            $table->timestampTz('layout_processed_at')->nullable()->after('chunked_at');
+            $table->timestampTz('tables_processed_at')->nullable()->after('layout_processed_at');
+            $table->timestampTz('vision_processed_at')->nullable()->after('tables_processed_at');
+
+            $table->timestampTz('last_reviewed_pass_at')->nullable()->after('reviewed_at');
+            $table->string('retrieval_readiness')->default('draft')->after('review_status'); 
+            // draft|partial|ready|approved
+
+            $table->index(['retrieval_readiness']);
+            $table->index(['has_tables_structured']);
+            $table->index(['has_equations']);
+        });
+    }
+
+    public function down(): void
+    {
+        Schema::table('ai.source_documents', function (Blueprint $table) {
+            // $table->dropIndex(['retrieval_readiness']);
+            // $table->dropIndex(['has_tables_structured']);
+            // $table->dropIndex(['has_equations']);
+
+            $table->dropColumn([
+                'layout_version',
+                'table_extraction_version',
+                'vision_version',
+                'has_tables_structured',
+                'has_equations',
+                'layout_processed_at',
+                'tables_processed_at',
+                'vision_processed_at',
+                'last_reviewed_pass_at',
+                'retrieval_readiness',
+            ]);
+        });
+    }
+};
+==================== lms-backend/database/migrations/2026_03_19_102611_alter_ai_source_chunks_for_editorial_rag_upgrade.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::table('ai.source_chunks', function (Blueprint $table) {
+            $table->string('section_path')->nullable()->after('heading');
+            $table->unsignedBigInteger('source_element_start_id')->nullable()->after('source_page_end_id');
+            $table->unsignedBigInteger('source_element_end_id')->nullable()->after('source_element_start_id');
+
+            $table->longText('embedding_text')->nullable()->after('text');
+            $table->boolean('needs_reembedding')->default(false)->after('embedding_text');
+
+            $table->string('pedagogical_role')->nullable()->after('chunk_type');
+            // concept_explanation|worked_example|activity|assessment|summary|reference|teacher_note
+
+            $table->boolean('is_instructional')->default(true)->after('pedagogical_role');
+            $table->boolean('is_assessment_content')->default(false)->after('is_instructional');
+
+            $table->integer('review_priority')->default(0)->after('sort_key');
+
+            $table->index(['needs_reembedding']);
+            $table->index(['pedagogical_role']);
+            $table->index(['is_instructional']);
+            $table->index(['is_assessment_content']);
+        });
+
+        DB::statement('ALTER TABLE ai.source_chunks
+            ADD CONSTRAINT fk_ai_source_chunks_element_start
+            FOREIGN KEY (source_element_start_id)
+            REFERENCES ai.source_elements(id)
+            ON DELETE SET NULL;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_chunks
+            ADD CONSTRAINT fk_ai_source_chunks_element_end
+            FOREIGN KEY (source_element_end_id)
+            REFERENCES ai.source_elements(id)
+            ON DELETE SET NULL;
+        ');
+
+        DB::statement("
+            UPDATE ai.source_chunks
+            SET
+                embedding_text = text,
+                needs_reembedding = false,
+                is_instructional = true,
+                is_assessment_content = CASE
+                    WHEN chunk_type IN ('exercise') THEN true
+                    ELSE false
+                END
+        ");
+    }
+
+    public function down(): void
+    {
+        DB::statement('ALTER TABLE ai.source_chunks DROP CONSTRAINT IF EXISTS fk_ai_source_chunks_element_start;');
+        DB::statement('ALTER TABLE ai.source_chunks DROP CONSTRAINT IF EXISTS fk_ai_source_chunks_element_end;');
+
+        Schema::table('ai.source_chunks', function (Blueprint $table) {
+            $table->dropIndex(['needs_reembedding']);
+            $table->dropIndex(['pedagogical_role']);
+            $table->dropIndex(['is_instructional']);
+            $table->dropIndex(['is_assessment_content']);
+
+            $table->dropColumn([
+                'section_path',
+                'source_element_start_id',
+                'source_element_end_id',
+                'embedding_text',
+                'needs_reembedding',
+                'pedagogical_role',
+                'is_instructional',
+                'is_assessment_content',
+                'review_priority',
+            ]);
+        });
+    }
+};
+==================== lms-backend/database/migrations/2026_03_19_102620_alter_ai_source_visuals_for_editorial_rag_upgrade.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        Schema::table('ai.source_visuals', function (Blueprint $table) {
+            $table->longText('ocr_text')->nullable()->after('alt_text');
+            $table->longText('reviewed_summary')->nullable()->after('ocr_text');
+            $table->longText('embedding_text')->nullable()->after('reviewed_summary');
+
+            $table->string('pedagogical_role')->nullable()->after('visual_type');
+            // core_explanation|supporting_example|activity_prompt|assessment_figure|decoration|reference
+
+            $table->string('importance_level')->default('medium')->after('pedagogical_role');
+            // low|medium|high|critical
+
+            $table->boolean('contains_labels')->default(false)->after('importance_level');
+            $table->boolean('contains_text_in_image')->default(false)->after('contains_labels');
+            $table->boolean('is_decorative')->default(false)->after('contains_text_in_image');
+
+            $table->boolean('needs_reembedding')->default(false)->after('is_decorative');
+
+            $table->index(['pedagogical_role']);
+            $table->index(['importance_level']);
+            $table->index(['needs_reembedding']);
+        });
+
+        DB::statement("
+            UPDATE ai.source_visuals
+            SET
+                embedding_text = COALESCE(caption_text, alt_text, surrounding_text),
+                needs_reembedding = false
+        ");
+    }
+
+    public function down(): void
+    {
+        Schema::table('ai.source_visuals', function (Blueprint $table) {
+            $table->dropIndex(['pedagogical_role']);
+            $table->dropIndex(['importance_level']);
+            $table->dropIndex(['needs_reembedding']);
+
+            $table->dropColumn([
+                'ocr_text',
+                'reviewed_summary',
+                'embedding_text',
+                'pedagogical_role',
+                'importance_level',
+                'contains_labels',
+                'contains_text_in_image',
+                'is_decorative',
+                'needs_reembedding',
+            ]);
+        });
+    }
+};
+==================== lms-backend/database/migrations/2026_03_19_103312_create_ai_source_tables_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.source_tables', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('source_document_id');
+            $table->unsignedBigInteger('source_page_id')->nullable();
+            $table->unsignedBigInteger('source_element_id')->nullable();
+
+            $table->integer('table_index')->default(0);
+            $table->integer('page_start')->nullable();
+            $table->integer('page_end')->nullable();
+
+            $table->string('title')->nullable();
+            $table->longText('caption_text')->nullable();
+
+            $table->json('bbox')->nullable();
+
+            $table->json('headers_json')->nullable();
+            $table->json('rows_json')->nullable();
+
+            $table->longText('normalized_text')->nullable();
+            $table->longText('reviewed_summary')->nullable();
+            $table->longText('embedding_text')->nullable();
+
+            $table->string('table_type')->default('data_table');
+            // data_table|comparison_table|schedule|grading_scheme|formula_table|marking_scheme|other
+
+            $table->string('pedagogical_role')->nullable();
+            $table->string('importance_level')->default('medium');
+
+            $table->boolean('is_active')->default(true);
+            $table->boolean('needs_reembedding')->default(false);
+
+            $table->string('status')->default('detected');
+            // detected|reviewed|approved|inactive
+
+            $table->unsignedBigInteger('reviewed_by')->nullable();
+            $table->timestampTz('reviewed_at')->nullable();
+
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['source_document_id']);
+            $table->index(['source_page_id']);
+            $table->index(['source_element_id']);
+            $table->index(['table_type', 'status']);
+            $table->index(['is_active']);
+            $table->index(['needs_reembedding']);
+        });
+
+        DB::statement('ALTER TABLE ai.source_tables
+            ADD CONSTRAINT fk_ai_source_tables_doc
+            FOREIGN KEY (source_document_id)
+            REFERENCES ai.source_documents(id)
+            ON DELETE CASCADE;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_tables
+            ADD CONSTRAINT fk_ai_source_tables_page
+            FOREIGN KEY (source_page_id)
+            REFERENCES ai.source_pages(id)
+            ON DELETE SET NULL;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_tables
+            ADD CONSTRAINT fk_ai_source_tables_element
+            FOREIGN KEY (source_element_id)
+            REFERENCES ai.source_elements(id)
+            ON DELETE SET NULL;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_tables');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_19_103330_create_ai_source_table_cells_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.source_table_cells', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('source_table_id');
+
+            $table->integer('row_index');
+            $table->integer('col_index');
+
+            $table->integer('row_span')->default(1);
+            $table->integer('col_span')->default(1);
+
+            $table->boolean('is_header')->default(false);
+
+            $table->longText('text')->nullable();
+            $table->longText('normalized_text')->nullable();
+
+            $table->json('bbox')->nullable();
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['source_table_id']);
+            $table->index(['source_table_id', 'row_index', 'col_index']);
+            $table->unique(
+                ['source_table_id', 'row_index', 'col_index'],
+                'ai_source_table_cells_unique_position'
+            );
+        });
+
+        DB::statement('ALTER TABLE ai.source_table_cells
+            ADD CONSTRAINT fk_ai_source_table_cells_table
+            FOREIGN KEY (source_table_id)
+            REFERENCES ai.source_tables(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_table_cells');
+    }
+};
+==================== lms-backend/database/migrations/2026_03_19_103347_create_ai_source_chunk_tables_table.php ====================
+<?php
+
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\DB;
+
+return new class extends Migration {
+    public function up(): void
+    {
+        DB::statement('CREATE SCHEMA IF NOT EXISTS ai;');
+
+        Schema::create('ai.source_chunk_tables', function (Blueprint $table) {
+            $table->id();
+
+            $table->unsignedBigInteger('chunk_id');
+            $table->unsignedBigInteger('table_id');
+
+            $table->string('relation_type')->default('supporting_table');
+            // supporting_table|primary_table|derived_summary|caption_for
+
+            $table->integer('sort_order')->default(0);
+            $table->json('metadata')->nullable();
+
+            $table->timestampsTz();
+
+            $table->index(['chunk_id']);
+            $table->index(['table_id']);
+            $table->unique(
+                ['chunk_id', 'table_id', 'relation_type'],
+                'ai_source_chunk_tables_unique'
+            );
+        });
+
+        DB::statement('ALTER TABLE ai.source_chunk_tables
+            ADD CONSTRAINT fk_ai_source_chunk_tables_chunk
+            FOREIGN KEY (chunk_id)
+            REFERENCES ai.source_chunks(id)
+            ON DELETE CASCADE;
+        ');
+
+        DB::statement('ALTER TABLE ai.source_chunk_tables
+            ADD CONSTRAINT fk_ai_source_chunk_tables_table
+            FOREIGN KEY (table_id)
+            REFERENCES ai.source_tables(id)
+            ON DELETE CASCADE;
+        ');
+    }
+
+    public function down(): void
+    {
+        Schema::dropIfExists('ai.source_chunk_tables');
+    }
+};

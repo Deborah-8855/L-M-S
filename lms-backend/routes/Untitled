@@ -1,0 +1,18 @@
+Route::get('/test-retrieve', function () {
+
+    $query = "What is machine learning?";
+
+    // 1. Generate embedding for query
+    $embedding = app(App\Services\EmbeddingService::class)
+                    ->embed($query);
+
+    // 2. Retrieve similar chunks
+    $chunks = DB::select("
+        SELECT content
+        FROM ai.source_chunks
+        ORDER BY embedding <-> ?
+        LIMIT 5
+    ", [$embedding]);
+
+    return response()->json($chunks);
+});
